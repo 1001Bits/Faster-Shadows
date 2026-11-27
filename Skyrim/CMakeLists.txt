@@ -108,7 +108,9 @@ set(SOURCES
   src/main.cpp
   src/Compat.cpp
   src/FrameClock.cpp
+  src/GpuTimer.cpp
   src/LampShadows.cpp
+  src/Menu.cpp
   src/Patch.cpp
   src/RainOcclusion.cpp
   src/ReceiverDepth.cpp

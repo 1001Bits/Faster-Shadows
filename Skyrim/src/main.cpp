@@ -2,6 +2,7 @@
 #include "PCH.h"
 
 #include "Compat.h"
+#include "Menu.h"
 #include "LampShadows.h"
 #include "RainOcclusion.h"
 #include "Settings.h"
@@ -243,7 +244,12 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse) {
     const auto* plugin = SKSE::PluginDeclaration::GetSingleton();
     logger::info("{} {} on Skyrim{} {}", plugin->GetName(), plugin->GetVersion().string(), REL::Module::IsVR() ? " VR" : "",
                  REL::Module::get().version().string());
+    if (REL::Module::IsVR()) {
+        logger::info("Skyrim VR is not supported yet: nothing installed");
+        return true;
+    }
     fss::LoadSettings();
+    fss::menu::Register();
     const auto messaging = SKSE::GetMessagingInterface();
     if (!messaging || !messaging->RegisterListener(OnMessage)) {
         logger::critical("Could not register for SKSE messages");

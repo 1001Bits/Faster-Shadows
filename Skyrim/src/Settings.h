@@ -47,10 +47,13 @@ struct Settings {
     int labProbeColumn{-1}, labProbeRow{-1};  // diagnostics: a depth tile whose receiver cells and left-out casters are logged
     bool labCellsDirect{};  // the receiver cell pass with one global atomic per pixel (the earlier form, ~4x the GPU time)
     bool labMaskNearest{true};  // the receiver masks also for the nearest cascade ([Lab] MaskNearest=0 leaves it out)
+    bool labGpuTimer{};  // GPU time of the shadow maps per frame in the toggle windows' log lines
     bool labOpenShadersLate{true};  // beside Open Shaders on AE the pass-draw hooks go in after its own (0: before)
     bool labGpuAir{true};  // the receiver masks' volumetric air marked on the GPU (~0.005 ms) rather than the CPU (~0.6 ms in towns)
 };
 
 const Settings& GetSettings() noexcept;
 void LoadSettings();
+// Writes one key of FasterShadows.ini (the settings page).
+void SaveSetting(const wchar_t* section, const wchar_t* key, const wchar_t* value);
 }  // namespace fss

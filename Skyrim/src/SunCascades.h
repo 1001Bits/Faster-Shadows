@@ -12,6 +12,8 @@ void Reset(const char* why);
 void Toggle();
 // False while the development toggle has switched Faster Shadows off.
 bool LiveEnabled() noexcept;
+// Whether the cascade hooks went in (Enabled=1 and the game's code as expected).
+bool Installed() noexcept;
 // Once the game's settings are read (data loaded): on Skyrim VR, keeps no cascade while the game accumulates its shadow
 // maps first (bAccumulateShadowMapsFirst:VR, on by default), where a kept cascade hung the shadow draw in testing.
 void CheckGameSettings();

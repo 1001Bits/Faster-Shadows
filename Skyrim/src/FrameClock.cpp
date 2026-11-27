@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Asciimov. SPDX-License-Identifier: MIT
 #include "PCH.h"
 #include "FrameClock.h"
+#include "GpuTimer.h"
 #include "SunCascades.h"
 
 #include "Patch.h"
@@ -49,6 +50,7 @@ HRESULT PresentThunk(REX::W32::IDXGISwapChain* self, std::uint32_t sync, std::ui
     tag = 0;
     lastEntry = entry;
     sun::CaptureReceiverDepth();
+    gpu::FrameEnd();
     const auto result = originalPresent(self, sync, flags);
     if (lastFrameMs > 0.0 && lastFrameMs < 250.0) {
         const double inside = std::min(static_cast<double>(Now() - entry) / TicksPerMs() / lastFrameMs, 1.0);

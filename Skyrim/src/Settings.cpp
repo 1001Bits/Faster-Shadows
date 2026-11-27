@@ -75,7 +75,6 @@ void LoadSettings() {
     c.minSunCosine = sunTurn > 0.0f ? static_cast<float>(std::cos(static_cast<double>(sunTurn) * 0.017453292519943295)) : 1.0f;
     // Aggressive (opt-in): the middle cascade waits up to 4 frames and 50 ms, the far one up to 8 frames and 100 ms, all
     // three outer cascades may wait in the same frame, and the view may move 128 units before a waiting cascade redraws.
-    s.aggressive = Bool(path, L"SunShadows", L"Aggressive", s.aggressive);
     auto& a = s.cadenceAggressive;
     a = c;
     a.midInterval = std::max(a.midInterval, 4u);
@@ -88,7 +87,6 @@ void LoadSettings() {
     s.smoothPacing = Bool(path, L"SunShadows", L"SmoothPacing", s.smoothPacing);
     s.crunchyBiscuit007 = Bool(path, L"SunShadows", L"CrunchyBiscuit007", s.crunchyBiscuit007);
     s.skipEmptyCascades = Bool(path, L"SunShadows", L"SkipEmptyCascades", s.skipEmptyCascades);
-    s.vrCascades = Bool(path, L"VR", L"StaggeredCascades", s.vrCascades);
     s.rainMapFrames = static_cast<std::uint32_t>(Int(path, L"RainOcclusion", L"MapFrames", 3, 1, 16));
     const auto reuse = Int(path, L"LampShadows", L"Reuse", 2, 0, 2);
     s.lampReuse = reuse != 0;
@@ -113,6 +111,7 @@ void LoadSettings() {
     s.labProbeRow = static_cast<int>(Int(path, L"Lab", L"ProbeRow", -1, -1, 255));
     s.labGpuAir = Bool(path, L"Lab", L"GpuAir", true);
     s.labOpenShadersLate = Bool(path, L"Lab", L"OpenShadersLate", true);
+    s.labGpuTimer = Bool(path, L"Lab", L"GpuTimer", false);
     s.labMaskNearest = Bool(path, L"Lab", L"MaskNearest", true);
     s.labCellsDirect = Bool(path, L"Lab", L"CellsDirect", false);
     s.receiverMask = s.labReceiverMask ? s.labReceiverMask
@@ -137,5 +136,8 @@ void LoadSettings() {
                  found ? "" : " (FasterShadows.ini not found, defaults)", s.enabled, s.cascadeCadence, c.nearInterval, c.midInterval,
                  c.farInterval, c.nearMaxAgeMs, c.innerMaxAgeMs, c.midMaxAgeMs, c.farMaxAgeMs, c.maxWaiting, c.maxMove, maxTurn, sunTurn, s.aggressive, s.smoothPacing, s.crunchyBiscuit007,
                  s.skipEmptyCascades, s.rainMapFrames, s.lampReuse, s.lampStillFrames, s.lampRefreshByTime, s.lampSkipOffscreen, s.diagnostics);
+}
+void SaveSetting(const wchar_t* section, const wchar_t* key, const wchar_t* value) {
+    WritePrivateProfileStringW(section, key, value, IniPath().c_str());
 }
 }  // namespace fss

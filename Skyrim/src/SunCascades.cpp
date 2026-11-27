@@ -7,6 +7,7 @@
 #include "CascadeCadence.h"
 #include "Compat.h"
 #include "FrameClock.h"
+#include "GpuTimer.h"
 #include "LampShadows.h"
 #include "Patch.h"
 #include "RainOcclusion.h"
@@ -571,14 +572,21 @@ void BuildView(void* light, std::uint32_t count) {
     view.shadowDistance = shadowDistance ? shadowDistance->GetFloat() : 0.0f;
 }
 
+// [Lab] GpuTimer: the GPU means of the window that just ended, for the toggle's log line.
+std::string GpuWindow() {
+    const auto t = gpu::Take();
+    if (!GetSettings().labGpuTimer || !t.frames) return {};
+    return std::format("; GPU: shadow maps {:.3f} ms/frame, {:.3f} ms from frame to frame ({} frames)", t.shadowMs, t.frameMs, t.frames);
+}
 void ApplyToggle(std::chrono::steady_clock::time_point now) {
     ++windowFrames;
     if (!toggleRequested.exchange(false)) return;
     const bool was = liveEnabled.load();
     const double seconds = windowStart.time_since_epoch().count() ? std::chrono::duration<double>(now - windowStart).count() : 0.0;
     if (seconds > 0.0 && windowFrames > 1)
-        logger::info("Development toggle: staggered cascades {} after a window with them {}: {} frames in {:.2f} s, {:.2f} ms/frame ({:.1f} FPS)",
-                     was ? "off" : "on", was ? "on" : "off", windowFrames, seconds, seconds * 1000.0 / windowFrames, windowFrames / seconds);
+        logger::info("Development toggle: staggered cascades {} after a window with them {}: {} frames in {:.2f} s, {:.2f} ms/frame ({:.1f} FPS){}",
+                     was ? "off" : "on", was ? "on" : "off", windowFrames, seconds, seconds * 1000.0 / windowFrames, windowFrames / seconds,
+                     GpuWindow());
     else
         logger::info("Development toggle: staggered cascades {}", was ? "off" : "on");
     liveEnabled.store(!was);
@@ -833,7 +841,7 @@ void CullThunk(void* light, std::uint8_t* descriptor, std::uint32_t* count, void
     }
 }
 
-void RenderThunk(void* light, std::uint8_t* descriptor, std::uint32_t* count, std::uint32_t flags) {
+void RenderBody(void* light, std::uint8_t* descriptor, std::uint32_t* count, std::uint32_t flags) {
     const bool sun = IsSun(light);
     if (!sun) {
         // Another light drawing into the sun's maps would overwrite a kept cascade.
@@ -920,6 +928,12 @@ void RenderThunk(void* light, std::uint8_t* descriptor, std::uint32_t* count, st
     }
     Save(light, static_cast<std::uint32_t>(i));
     cadence.Rendered(bit, view);
+}
+// Every shadow map's render, timed on the GPU for [Lab] GpuTimer.
+void RenderThunk(void* light, std::uint8_t* descriptor, std::uint32_t* count, std::uint32_t flags) {
+    gpu::MapBegin();
+    RenderBody(light, descriptor, count, flags);
+    gpu::MapEnd();
 }
 
 constexpr std::uint8_t cullPrologue[]{0x48, 0x8B, 0xC4, 0x55, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x68, 0xA9, 0x48, 0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00};
@@ -1255,6 +1269,7 @@ bool Install() {
         }
     }
     timing.store(GetSettings().diagnostics);
+    gpu::Enable(GetSettings().labGpuTimer);
     if (const auto* setting = RE::INISettingCollection::GetSingleton() ? RE::INISettingCollection::GetSingleton()->GetSetting("iNumSplits:Display") : nullptr)
         logger::info("Staggered cascades installed (iNumSplits {})", setting->GetInteger());
     else
@@ -1402,6 +1417,7 @@ void Toggle() {
     if (lastPlan.time_since_epoch().count() == 0 || now - lastPlan > 250ms) ApplyToggle(now);
 }
 bool LiveEnabled() noexcept { return liveEnabled.load(std::memory_order_relaxed); }
+bool Installed() noexcept { return originalRender != nullptr; }
 
 void Reset(const char* why) {
     std::scoped_lock guard(lock);

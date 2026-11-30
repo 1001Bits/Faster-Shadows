@@ -61,6 +61,14 @@ inline CadenceSettings CrunchyBiscuit007(CadenceSettings s) noexcept {
 
 inline constexpr std::uint32_t maxCascades = 4;
 
+// A cascade camera as its map was fitted: world position, world rotation (row-major) and its orthographic
+// left/right/top/bottom/near/far.
+struct CascadeBox {
+    Vec3 origin{};
+    std::array<float, 9> rotation{};
+    std::array<float, 6> frustum{};
+};
+
 struct CascadeView {
     Vec3 eye{};
     std::array<float, 9> rotation{};  // view camera world rotation, row-major
@@ -72,9 +80,11 @@ struct CascadeView {
     std::uintptr_t cell{};
     std::array<std::uint64_t, maxCascades> slots{};  // render target << 32 | slice, per cascade
     std::uint32_t count{};
-    std::array<float, maxCascades> splitEnds{};  // view depth at which each cascade ends; 0 when unknown
-    float shadowDistance{};                      // the sun's shadow distance, where the last cascade ends; 0 when unknown
-    float frameMs{};                             // smoothed frame time for the age limits; 0 unknown
+    std::array<float, maxCascades> splitStarts{};  // view depth at which each cascade starts
+    std::array<float, maxCascades> splitEnds{};    // view depth at which each cascade ends; 0 when unknown
+    std::array<CascadeBox, maxCascades> boxes{};   // each cascade camera as fitted for the map it just drew
+    float shadowDistance{};                        // the sun's shadow distance, where the last cascade ends; 0 when unknown
+    float frameMs{};                               // smoothed frame time for the age limits; 0 unknown
 };
 
 inline std::uint32_t AgedInterval(std::uint32_t frames, float maxAgeMs, float frameMs, std::uint32_t cap) noexcept {
@@ -122,9 +132,57 @@ inline bool SunWithin(float minSunCosine, Vec3 kept, Vec3 now) noexcept {
     return lengths > 0 && dot >= minSunCosine * lengths;
 }
 
+// How far each corner of the view's depth slice of a cascade (near/far x bottom/top x left/right) reaches past each side of a
+// cascade box (near, far, left, right, bottom, top); negative inside. All NaN when a corner cannot be placed.
+using SliceOverflow = std::array<double, 48>;
+inline bool BoxKnown(const CascadeBox& box) noexcept {
+    const auto& f = box.frustum;
+    for (const float v : f)
+        if (!std::isfinite(v)) return false;
+    return f[1] > f[0] && f[2] > f[3] && f[5] > f[4];
+}
+inline SliceOverflow Overflow(const CascadeView& view, std::uint32_t cascade, const CascadeBox& box) noexcept {
+    SliceOverflow over{};
+    std::size_t at = 0;
+    const auto& r = view.rotation;  // the view camera looks along its first column, up its second, right its third
+    const auto& b = box.rotation;
+    const auto& f = box.frustum;
+    for (const float depth : {view.splitStarts[cascade], view.splitEnds[cascade]}) {
+        for (const float up : {view.frustum[3], view.frustum[2]}) {
+            for (const float right : {view.frustum[0], view.frustum[1]}) {
+                const double p[3] = {view.eye.x + depth * (static_cast<double>(r[0]) + up * r[1] + right * r[2]) - box.origin.x,
+                                     view.eye.y + depth * (static_cast<double>(r[3]) + up * r[4] + right * r[5]) - box.origin.y,
+                                     view.eye.z + depth * (static_cast<double>(r[6]) + up * r[7] + right * r[8]) - box.origin.z};
+                double inBox[3];
+                for (int k = 0; k < 3; ++k) inBox[k] = p[0] * b[k] + p[1] * b[3 + k] + p[2] * b[6 + k];
+                const double sides[6] = {f[4] - inBox[0], inBox[0] - f[5], f[0] - inBox[2], inBox[2] - f[1], f[3] - inBox[1], inBox[1] - f[2]};
+                for (const double side : sides) {
+                    if (!std::isfinite(side)) {
+                        over.fill(std::numeric_limits<double>::quiet_NaN());
+                        return over;
+                    }
+                    over[at++] = side;
+                }
+            }
+        }
+    }
+    return over;
+}
+// Whether the view's slice of a cascade still lies inside the box its kept map was drawn from. Each corner may reach past a
+// side only as far as it did when drawn (the engine's fit can leave a corner outside), plus a thousandth of the box for
+// rounding at its edges.
+inline bool SliceInside(const CascadeView& view, std::uint32_t cascade, const CascadeBox& box, const SliceOverflow& drawn) noexcept {
+    const auto& f = box.frustum;
+    const double size[3] = {static_cast<double>(f[5]) - f[4], static_cast<double>(f[1]) - f[0], static_cast<double>(f[2]) - f[3]};
+    const auto over = Overflow(view, cascade, box);
+    for (std::size_t k = 0; k < over.size(); ++k)
+        if (!(over[k] <= std::max(drawn[k], 0.0) + size[k % 6 / 2] * 1e-3)) return false;
+    return true;
+}
+
 // Why a cascade that could have waited drew after all (the Diagnostics log counts them).
-enum class CadenceRefusal : std::uint8_t { Owner, Slot, Cell, Sun, View, Move, Turn, Count };
-inline constexpr const char* refusalNames[] = {"owner", "slot", "cell", "sun", "view", "move", "turn"};
+enum class CadenceRefusal : std::uint8_t { Owner, Slot, Cell, Sun, View, Move, Turn, Box, Count };
+inline constexpr const char* refusalNames[] = {"owner", "slot", "cell", "sun", "view", "move", "turn", "box"};
 
 class CascadeCadence {
     struct History {
@@ -136,6 +194,9 @@ class CascadeCadence {
         std::uintptr_t light{}, camera{}, accumulator{}, cell{};
         std::uint64_t slot{};
         float splitEnd{}, shadowDistance{};
+        CascadeBox box{};
+        SliceOverflow overflow{};
+        bool boxKnown{};
         bool valid{};
     };
     std::array<History, maxCascades> history{};
@@ -182,6 +243,9 @@ class CascadeCadence {
         const double moveSquared = static_cast<double>(s.maxMove) * s.maxMove;
         if (!(DistanceSquared(h.eye, view.eye) <= moveSquared)) return CadenceRefusal::Move;
         if (!(TurnCosine(h.rotation, view.rotation) >= s.minTurnCosine)) return CadenceRefusal::Turn;
+        // A small move or turn can still swing a slice's far corners out of the box its map covers.
+        if (h.boxKnown && !view.orthographic && view.splitEnds[i] > view.splitStarts[i] && !SliceInside(view, i, h.box, h.overflow))
+            return CadenceRefusal::Box;
         return CadenceRefusal::Count;
     }
 
@@ -245,9 +309,12 @@ public:
     void Rendered(std::uint32_t mask, const CascadeView& view) noexcept {
         for (std::uint32_t i = 0; i < count && i < maxCascades; ++i) {
             if (!(mask >> i & 1)) continue;
+            // the slice's corners are placed through the frustum's tangents, which an orthographic view does not have
+            const bool boxKnown = BoxKnown(view.boxes[i]) && !view.orthographic && view.splitEnds[i] > view.splitStarts[i];
             history[i] = {frame,           view.eye,          view.sun[i], view.rotation,       view.frustum,
                           view.orthographic, view.light,      view.cameras[i], view.accumulators[i], view.cell,
-                          view.slots[i],   view.splitEnds[i], view.shadowDistance, true};
+                          view.slots[i],   view.splitEnds[i], view.shadowDistance, view.boxes[i],
+                          boxKnown ? Overflow(view, i, view.boxes[i]) : SliceOverflow{}, boxKnown, true};
         }
     }
     void Forget(std::uint32_t mask) noexcept {

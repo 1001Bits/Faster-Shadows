@@ -272,6 +272,43 @@ int main() {
         const auto every = Run(slow, s, w, 41);
         CHECK(every[1] == 41);
     }
+    {  // a turn under the turn limit that swings the far slice out of the box its map was drawn from redraws it
+        const auto boxed = [](float halfWidth) {
+            auto v = View(2);
+            v.splitStarts = {5, 1000};
+            v.boxes[1] = {{0, 0, 0}, {1, 0, 0, 0, 1, 0, 0, 0, 1}, {-halfWidth, halfWidth, halfWidth, -halfWidth, 0, 3000}};
+            return v;
+        };
+        const float turn = 1.5f * 3.14159265f / 180.0f, cs = std::cos(turn), sn = std::sin(turn);
+        CadenceSettings s{};
+        s.midMaxAgeMs = s.farMaxAgeMs = 0;
+        {
+            CascadeCadence c;
+            auto v = boxed(2020);
+            c.Plan(s, v);
+            c.Rendered(3, v);
+            CHECK(c.Plan(s, v) & 2);  // still: the slice lies inside, the far map is kept
+            c.Rendered(1, v);
+            v.rotation = {cs, 0, -sn, 0, 1, 0, sn, 0, cs};
+            CHECK(!(c.Plan(s, v) & 2));
+            CHECK(c.TakeRefusals()[static_cast<std::size_t>(CadenceRefusal::Box)] == 1);
+        }
+        {  // a corner the engine's fit already left outside when the map drew does not refuse it on its own
+            CascadeCadence c;
+            auto v = boxed(1990);
+            c.Plan(s, v);
+            c.Rendered(3, v);
+            CHECK(c.Plan(s, v) & 2);
+        }
+        {  // no box read (an empty slice or an unknown camera): the move and turn limits decide as before
+            CascadeCadence c;
+            auto v = View(2);
+            c.Plan(s, v);
+            c.Rendered(3, v);
+            v.rotation = {cs, 0, -sn, 0, 1, 0, sn, 0, cs};
+            CHECK(c.Plan(s, v) & 2);
+        }
+    }
     if (failures) std::printf("%d failure(s)\n", failures);
     else std::printf("all passed\n");
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;

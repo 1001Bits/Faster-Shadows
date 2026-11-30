@@ -51,6 +51,7 @@ constexpr Layout flat{0xF0, 0x40, 0, 0x48, 0x54, 0x58, 0xE8, {{{0x00, 0x40}, {0x
 constexpr Layout vr{0x108, 0x40, 0x48, 0x50, 0x64, 0x70, 0x100, {{{0x00, 0x40}, {0x74, 0xF8}}}, {{{0x48, 0xB0}, {0x138, 0x178}, {0x1CC, 0x208}}}, 0x1CC, 0x588,
                     0x604};
 constexpr std::uint32_t lightCount = 0x140, lightDescriptors = 0x148, lightDescriptorSize = 0x158;
+constexpr std::uint32_t cameraWorldRotate = 0x7C, cameraWorldTranslate = 0xA0;  // an NiCamera's world transform
 constexpr std::int32_t targetSunMaps = 2, targetVolumetricMaps = 3;  // RENDER_TARGET_DEPTHSTENCIL
 constexpr std::uint32_t volumetricPass = 0x100;
 constexpr std::size_t maxState = 0x100;
@@ -534,6 +535,17 @@ void Restore(void* light, std::uint32_t i) {
     if (camera2 && reinterpret_cast<std::uintptr_t>(camera2) == s.camera2) CopyCamera(static_cast<std::uint8_t*>(camera2), s.camera2Bytes.data(), false);
 }
 
+// A cascade camera's world transform and orthographic frustum, as fitted for the map it drew.
+CascadeBox BoxOf(const void* camera) noexcept {
+    CascadeBox box{};
+    if (!camera) return box;
+    const auto* bytes = static_cast<const std::uint8_t*>(camera);
+    std::memcpy(box.rotation.data(), bytes + cameraWorldRotate, sizeof(box.rotation));
+    std::memcpy(&box.origin, bytes + cameraWorldTranslate, sizeof(box.origin));
+    std::memcpy(box.frustum.data(), bytes + layout->cameraFrustum, sizeof(box.frustum));
+    return box;
+}
+
 void BuildView(void* light, std::uint32_t count) {
     view = {};
     view.light = reinterpret_cast<std::uintptr_t>(light);
@@ -541,8 +553,8 @@ void BuildView(void* light, std::uint32_t count) {
     view.frameMs = frameMs;
     if (const auto* camera = RE::Main::WorldRootCamera()) {
         const auto* bytes = reinterpret_cast<const std::uint8_t*>(camera);
-        std::memcpy(view.rotation.data(), bytes + 0x7C, sizeof(view.rotation));
-        std::memcpy(&view.eye, bytes + 0xA0, sizeof(view.eye));
+        std::memcpy(view.rotation.data(), bytes + cameraWorldRotate, sizeof(view.rotation));
+        std::memcpy(&view.eye, bytes + cameraWorldTranslate, sizeof(view.eye));
         std::memcpy(view.frustum.data(), bytes + layout->cameraFrustum, sizeof(view.frustum));
         view.orthographic = bytes[layout->cameraFrustum + 0x18] != 0;
     } else {
@@ -560,6 +572,8 @@ void BuildView(void* light, std::uint32_t count) {
         view.slots[i] = static_cast<std::uint64_t>(static_cast<std::uint32_t>(At<std::int32_t>(descriptor, layout->descriptorTarget))) << 32 |
                         At<std::uint32_t>(descriptor, layout->descriptorSlice);
         view.sun[i] = camera ? ViewAxis(camera) : Vec3{std::numeric_limits<float>::quiet_NaN(), 0, 0};
+        // startSplitDistances[3] sits right before endSplitDistances[3]
+        view.splitStarts[i] = i < 3 ? At<float>(light, layout->lightSplitEnds - 0xC + i * 4) : 0.0f;
         view.splitEnds[i] = i < 3 ? At<float>(light, layout->lightSplitEnds + i * 4) : 0.0f;
     }
     // Mods such as Shadow Boost change the shadow distance at run time; the last cascade ends there.
@@ -927,6 +941,7 @@ void RenderBody(void* light, std::uint8_t* descriptor, std::uint32_t* count, std
         return;
     }
     Save(light, static_cast<std::uint32_t>(i));
+    view.boxes[i] = BoxOf(CameraOf(descriptor));
     cadence.Rendered(bit, view);
 }
 // Every shadow map's render, timed on the GPU for [Lab] GpuTimer.

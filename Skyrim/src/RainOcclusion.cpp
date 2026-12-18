@@ -31,7 +31,8 @@ struct Sites {
     std::uint32_t matrixStore;            // RenderMask: movaps [rdi+0xED0], xmm0
     std::uint32_t identityRows;           // RenderMask: movaps xmm0, [rip+X] (T's first row), from which three rows follow
 };
-constexpr std::uint32_t emitterMatrix = 0xED0, occlusionCamera = 0x50, rootCamera = 0x128, worldRotate = 0x7C, worldTranslate = 0xA0;
+constexpr std::uint32_t emitterMatrix = 0xED0, occlusionCamera = 0x50, worldRotate = 0x7C, worldTranslate = 0xA0;
+std::uint32_t rootCamera = 0x128;  // the world root node's camera (Skyrim VR: +0x150)
 constexpr std::size_t matrixBytes = 0x40, poseBytes = 0x30;
 
 SetupFn originalSetup = nullptr;
@@ -68,7 +69,7 @@ std::array<float, 3> Position(void* object) noexcept {
 }
 
 // Whether this frame keeps the last map: nothing that places the occlusion camera has changed and its turn has not come.
-bool Decide(void* precipitation) {
+bool Decide(void* precipitation, std::uint8_t* expectedEmitter = nullptr) {
     const auto tick = GetTickCount64();
     if (tick - lastCall > 250 || resetRequested.exchange(false)) last.valid = false;
     lastCall = tick;
@@ -80,8 +81,13 @@ bool Decide(void* precipitation) {
     void* camera = precipitation ? OcclusionCamera(precipitation) : nullptr;
     void* main = MainCamera();
     const bool same = last.valid && camera && main && last.precipitation == precipitation && last.camera == camera && last.main == main &&
+                      (!expectedEmitter || expectedEmitter == last.emitter) &&
                       std::memcmp(static_cast<std::uint8_t*>(camera) + worldRotate, last.pose.data(), poseBytes) == 0;
-    if (!same || sinceRender + 1 >= frames || !sun::LiveEnabled() || !live.load(std::memory_order_relaxed)) return false;
+    if (!same) {
+        if (expectedEmitter && expectedEmitter != last.emitter) last.valid = false;
+        return false;
+    }
+    if (sinceRender + 1 >= frames || !sun::LiveEnabled() || !live.load(std::memory_order_relaxed)) return false;
     ++sinceRender;
     ++keptFrames;
     return true;
@@ -133,11 +139,7 @@ void RenderThunk(void* precipitation, std::uint8_t* emitter) {
 // AeKeep, then either calls SetupMask and resumes, or jumps over the inlined draw to the target of its closing jump; a stub
 // at that jump records the drawn matrix.
 bool AeKeep(void* precipitation, std::uint8_t* emitter) {
-    if (!emitter || !Decide(precipitation)) return false;
-    if (emitter != last.emitter) {
-        last.valid = false;
-        return false;
-    }
+    if (!emitter || !Decide(precipitation, emitter)) return false;
     Follow(emitter);
     return true;
 }
@@ -211,9 +213,15 @@ bool InstallAE() {
     logger::info("Rain occlusion slicing installed: while it rains the occlusion map draws every {} frames, its matrix every frame", frames);
     return true;
 }
+bool InstallSlicing();
+bool installed = false;
 }  // namespace
 
-bool Install() {
+bool Install() { return installed = InstallSlicing(); }
+bool Installed() noexcept { return installed; }
+
+namespace {
+bool InstallSlicing() {
     const auto& s = GetSettings();
     frames = s.rainMapFrames;
     if (frames <= 1) {
@@ -224,20 +232,23 @@ bool Install() {
         logger::info("Rain occlusion slicing off: Community Shaders is loaded (its Skylighting reuses the rain occlusion pass)");
         return false;
     }
-    if (REL::Module::IsVR()) {
-        logger::info("Rain occlusion slicing: not available on Skyrim VR; the map draws every frame");
-        return false;
-    }
     if (REL::Module::IsAE()) return InstallAE();
-    const Sites sites{0xC0, 0xCB, 0x48, 0xE7, 0x9B};
-    const auto occlusion = REL::RelocationID(25634, 26175).address();
-    const auto setup = REL::RelocationID(25641, 26183).address();
-    const auto render = REL::RelocationID(25642, 26184).address();
+    // Skyrim VR 1.4.15 (Ghidra Combined): the same two calls at +0xC5/+0xD0 of RenderOcclusion (0x1403BE520), RenderMask
+    // (0x1403BF0B0) takes the main camera from the root node's +0x150 (mov rsi) and stores the one matrix per frame from rbx.
+    const bool vr = REL::Module::IsVR();
+    const Sites sites = vr ? Sites{0xC5, 0xD0, 0x4C, 0x113, 0xAD} : Sites{0xC0, 0xCB, 0x48, 0xE7, 0x9B};
+    const auto occlusion = vr ? REL::Module::get().base() + 0x3BE520 : REL::RelocationID(25634, 26175).address();
+    const auto setup = vr ? REL::Module::get().base() + 0x3BEEC0 : REL::RelocationID(25641, 26183).address();
+    const auto render = vr ? REL::Module::get().base() + 0x3BF0B0 : REL::RelocationID(25642, 26184).address();
+    if (vr) rootCamera = 0x150;
     const auto identity = RipTarget(render + sites.identityRows, 3, 7);
     const float rows[12]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    const std::uint8_t cameraOp[7]{0x48, 0x8B, static_cast<std::uint8_t>(vr ? 0xB0 : 0x98), static_cast<std::uint8_t>(rootCamera), static_cast<std::uint8_t>(rootCamera >> 8), 0x00, 0x00};
     const bool ok = CallsTo(occlusion + sites.setupCall, setup) && CallsTo(occlusion + sites.renderCall, render) &&
-                    Bytes(render + sites.cameraLoad, {0x48, 0x8B, 0x05}) && Bytes(render + sites.cameraLoad + 7, {0x48, 0x8B, 0x98, 0x28, 0x01, 0x00, 0x00}) &&
-                    Bytes(render + sites.matrixStore, {0x0F, 0x29, 0x87, 0xD0, 0x0E, 0x00, 0x00}) && Bytes(render + sites.identityRows, {0x0F, 0x28, 0x05}) &&
+                    Bytes(render + sites.cameraLoad, {0x48, 0x8B, 0x05}) &&
+                    std::memcmp(reinterpret_cast<const void*>(render + sites.cameraLoad + 7), cameraOp, sizeof(cameraOp)) == 0 &&
+                    Bytes(render + sites.matrixStore, {0x0F, 0x29, static_cast<std::uint8_t>(vr ? 0x83 : 0x87), 0xD0, 0x0E, 0x00, 0x00}) &&
+                    Bytes(render + sites.identityRows, {0x0F, 0x28, static_cast<std::uint8_t>(vr ? 0x3D : 0x05)}) &&
                     std::memcmp(reinterpret_cast<const void*>(identity), rows, sizeof(rows)) == 0;
     if (!ok) {
         logger::warn("Rain occlusion slicing off: the rain occlusion code at {} is not the expected game code (or another mod hooks it)",
@@ -251,6 +262,7 @@ bool Install() {
     logger::info("Rain occlusion slicing installed: while it rains the occlusion map draws every {} frames, its matrix every frame", frames);
     return true;
 }
+}  // namespace
 
 void Reset() { resetRequested.store(true); }
 bool Live() noexcept { return live.load(); }

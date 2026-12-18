@@ -69,7 +69,7 @@ inline void CopyWhileUnbound(REX::W32::ID3D11DeviceContext* context, REX::W32::I
         return;
     }
 
-    constexpr std::uint32_t slotCount = w32::D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
+    constexpr std::uint32_t slotCount = 8;
     w32::ID3D11RenderTargetView* targets[slotCount]{};
     w32::ID3D11DepthStencilView* depth = nullptr;
     context->OMGetRenderTargets(slotCount, targets, &depth);

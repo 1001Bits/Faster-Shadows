@@ -12,8 +12,16 @@ std::string ModuleOf(std::uintptr_t address) {
         !module)
         return "no module";
     wchar_t path[MAX_PATH]{};
-    if (!GetModuleFileNameW(module, path, MAX_PATH)) return "unknown module";
-    return std::filesystem::path(path).filename().string();
+    const auto len = GetModuleFileNameW(module, path, MAX_PATH);
+    if (!len) return "unknown module";
+    const wchar_t* name = path;
+    for (DWORD i = 0; i < len; ++i)
+        if (path[i] == L'\\' || path[i] == L'/') name = path + i + 1;
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, name, -1, nullptr, 0, nullptr, nullptr);
+    if (needed <= 1) return "unknown module";
+    std::string out(static_cast<std::size_t>(needed - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, name, -1, out.data(), needed, nullptr, nullptr);
+    return out;
 }
 
 namespace {

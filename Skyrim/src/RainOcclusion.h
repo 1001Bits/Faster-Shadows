@@ -6,6 +6,7 @@ namespace fss::rain {
 // only every MapFrames frames; between, its matrix follows the main camera. False when a site is not the expected game
 // code or Community Shaders (whose Skylighting reuses the pass) is loaded.
 bool Install();
+bool Installed() noexcept;
 void Reset();
 // [Lab] ToggleRain: whether the slicing runs (it starts on).
 bool Live() noexcept;

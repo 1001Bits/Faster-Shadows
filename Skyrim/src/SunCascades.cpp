@@ -1,6 +1,4 @@
 // Copyright (c) 2026 Asciimov. SPDX-License-Identifier: MIT
-#include "ReceiverDepth.h"
-#include "ReceiverMask.h"
 #include "PCH.h"
 #include "SunCascades.h"
 
@@ -11,6 +9,8 @@
 #include "LampShadows.h"
 #include "Patch.h"
 #include "RainOcclusion.h"
+#include "ReceiverDepth.h"
+#include "ReceiverMask.h"
 #include "Settings.h"
 
 #include <Windows.h>
@@ -65,15 +65,33 @@ std::uintptr_t sunVtable = 0;
 CullFn originalCull = nullptr;
 RenderFn originalRender = nullptr;
 
+// Skyrim VR 1.4.15 keeps a camera's live frustum outside the camera object: NiCamera's frustum setter (0x140CAAB50, Ghidra
+// Combined) writes the per-eye frustum array (data +0x180, 0x1C bytes per eye) and the frustum buffer (+0x178), not the
+// frustum at +0x1CC. The eye positions (+0x198, 0xC each) and rotations (+0x1B0, 0x24 each) sit beside it; each array's
+// count is at +0x10 of its header. A kept cascade's camera is only whole with these.
+struct VrEyes {
+    bool valid{};
+    std::array<std::uintptr_t, 4> storage{};  // frustum buffer, eye frusta, eye positions, eye rotations
+    std::array<std::uint32_t, 3> counts{};
+    std::array<std::uint8_t, 0x1C> buffer{};
+    std::array<std::uint8_t, 2 * 0x1C> frusta{};
+    std::array<std::uint8_t, 2 * 0xC> positions{};
+    std::array<std::uint8_t, 2 * 0x24> rotations{};
+};
+constexpr std::uint32_t vrFrustumBuffer = 0x178, vrEyeFrusta = 0x180, vrEyePositions = 0x198, vrEyeRotations = 0x1B0;
+constexpr std::uint32_t frustumBytes = 0x1C, positionBytes = 0xC, rotationBytes = 0x24;
+
 struct Snapshot {
     bool valid{};
     std::uintptr_t camera{}, camera2{};
     std::array<std::uint8_t, maxState> descriptor{}, cameraBytes{}, camera2Bytes{};
+    VrEyes eyes{}, eyes2{};
 };
 
 std::mutex lock;
 CascadeCadence cadence;
 CascadeView view{};
+bool viewInterior = false;  // the player is in an interior cell this frame
 std::array<Snapshot, maxCascades> snapshots{};
 std::uintptr_t planLight = 0;
 bool planned = false;
@@ -97,8 +115,50 @@ std::array<PassFn, 2> originalPassSite{};
 bool vrDrain = false;        // the pass-draw hooks are in place
 bool drainMode = false;      // this frame's plan drains its kept cascades
 bool flatDrain = false;      // SE/AE: the pass-draw hooks for the nearest and inner cascades' waits are in place
+std::atomic<bool> lampPassActive{false};
+std::atomic<bool> lampPassBackstop{false};
 std::uint32_t drainMask = 0; // kept cascades whose cull runs and whose render is drained this frame
 thread_local bool draining = false;
+thread_local std::uint32_t drainSlice = ~0u;
+// Skyrim VR 1.4.15: RenderMap (0x14134C370, Ghidra Combined) draws a cascade's first camera into a second depth target
+// (descriptor +0x68/+0x6C, swapped every frame when 0x1436ED28C is set) and then copies that target's slice into the
+// cascade's own map (ID3D11DeviceContext::CopySubresourceRegion at +0x241, same slice on both sides). A kept cascade draws
+// nothing, so that copy would overwrite its kept map with the other buffer's older or foreign depth: shadows that are not
+// there, jumping as the headset moves. While a kept cascade drains, that copy is left out.
+using CopyRegionFn = void(__stdcall*)(void* context, void* destination, std::uint32_t destinationSubresource, std::uint32_t x, std::uint32_t y,
+                                      std::uint32_t z, void* source, std::uint32_t sourceSubresource, const void* box);
+// The copy is hooked at RenderMap's own call (CALL qword ptr [R10+0x170] at 0x14134C5B1): the context's table is a per-object
+// copy that its owner rewrites, so a hook placed in it held for one call only (lab, 2026-11-29).
+constexpr std::uintptr_t vrCopyCall = 0x134C5B1;
+constexpr std::array<std::uint8_t, 7> vrCopyCallBytes{0x41, 0xFF, 0x92, 0x70, 0x01, 0x00, 0x00};
+constexpr std::size_t copyRegionSlot = 46;  // ID3D11DeviceContext::CopySubresourceRegion
+std::atomic<std::uint64_t> vrCopiesSkipped{0}, vrCopiesSeen{0};
+bool vrCopyHooked = false;
+void __stdcall CopySiteThunk(void* context, void* destination, std::uint32_t destinationSubresource, std::uint32_t x, std::uint32_t y,
+                             std::uint32_t z, void* source, std::uint32_t sourceSubresource, const void* box) {
+    if (draining) {
+        vrCopiesSeen.fetch_add(1, std::memory_order_relaxed);
+        if (destination != source && destinationSubresource == drainSlice && sourceSubresource == drainSlice && !box) {
+            vrCopiesSkipped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    const auto copy = reinterpret_cast<CopyRegionFn>((*static_cast<void***>(context))[copyRegionSlot]);
+    copy(context, destination, destinationSubresource, x, y, z, source, sourceSubresource, box);
+}
+bool HookCopyRegion() {
+    const auto site = REL::Module::get().base() + vrCopyCall;
+    if (std::memcmp(reinterpret_cast<const void*>(site), vrCopyCallBytes.data(), vrCopyCallBytes.size()) != 0) {
+        logger::warn("Skyrim VR: the eye-buffer copy call at {} is not the game's own (another mod changed it); kept cascades are not drained",
+                     reinterpret_cast<const void*>(site));
+        return false;
+    }
+    SKSE::GetTrampoline().write_call<5>(site, reinterpret_cast<std::uintptr_t>(&CopySiteThunk));
+    REL::safe_fill(site + 5, 0x90, vrCopyCallBytes.size() - 5);
+    vrCopyHooked = true;
+    logger::info("Skyrim VR: kept cascades leave out the eye-buffer copy into their map (RenderMap's copy call hooked)");
+    return true;
+}
 // Receiver marks: registering an object in a cascade's accumulator (BSShaderAccumulator::RegisterObject) ORs the cascade's
 // shadow-map bit (accumulator +0x164) into the object's light data ((object +0x128) +0x70, field +0x1C); the lighting pass
 // applies only the shadow maps whose bits an object carries. A waiting middle or far cascade skips its cull and its draw
@@ -110,15 +170,28 @@ thread_local std::vector<RE::NiPointer<RE::NiAVObject>>* capture = nullptr;     
 // Never destroyed: releasing game objects after the game's own teardown at exit crashes.
 auto& receivers = *new std::array<std::vector<RE::NiPointer<RE::NiAVObject>>, maxCascades>();  // guarded by lock
 std::uint32_t receiversValid = 0;                                                    // guarded by lock
+// Skinned actors drawn into each cascade's last real shadow map, to redraw the cascade if one walks away from the sun
+// (whose stale shadow-map depth would otherwise self-shadow its sunlit back).
+struct TrackedActor {
+    RE::NiPointer<RE::NiAVObject> node;
+    Vec3 drawn{};
+};
+constexpr std::size_t maxTrackedActors = 64;
+constexpr float actorAdvanceThreshold = 1.0f;
+constexpr double maxActorCheckDistanceSq = 4096.0 * 4096.0;
+auto& cascadeActors = *new std::array<std::vector<TrackedActor>, maxCascades>();  // guarded by lock
+thread_local std::vector<TrackedActor>* captureActors = nullptr;
 // Receiver masks ([Lab] ReceiverMask, counting only): per cascade, where the camera saw receivers in light space as of a
 // depth readback 2-3 frames old; a caster that can shade none of them is counted as one a mask would leave out.
 std::array<receivers::Mask, maxCascades> masks;
 std::uint32_t masksReady = 0;
+std::uint64_t lastMaskFrame = 0;
 bool probeMasks = false;  // the next mask build logs reference points (set by the report)
 // The masks pause where they leave out almost nothing (open country), where building and testing them costs more than
 // it saves: every 60 built frames, under 2% of tested casters left out pauses them for 240 frames.
 std::uint64_t maskWindowTested = 0, maskWindowLeft = 0;
 std::uint32_t maskWindowFrames = 0, maskPause = 0;
+thread_local std::uint64_t cullMaskTested = 0, cullMaskRejected = 0, cullMaskApplied = 0;
 // For the capture at Present: the frame of the last sun plan that set the cascades' light spaces, and whether the masks
 // stay paused past the next few frames.
 std::atomic<std::uint64_t> viewsFrame{0};
@@ -131,7 +204,9 @@ bool gpuBound = false;  // the masks rest while the graphics card sets the pace 
 std::array<std::array<int, 2>, maxCascades> probeCell{};
 std::array<int, maxCascades> probeBudget{};
 bool masksSafe = false;   // the camera has barely moved since the masks' depth frame: casters may be left out
-std::atomic<bool> maskLive{true};  // [Lab] ToggleMask
+std::atomic<bool> maskLive{true};  // [Lab] ToggleMask, the menu's hidden-caster culling switch
+std::atomic<bool> maskAvailable{false};
+std::atomic<bool> cascadesLive{true};  // the menu's staggered cascades switch
 // The main camera's pose at each capture, by frame number, to tell how far it moved since the masks' depth frame.
 struct Pose {
     std::uint64_t frame{};
@@ -163,9 +238,13 @@ std::atomic<float> planScale{1.0f}, presentScale{1.0f};  // diagnostics: the las
 // it (the last cascade: out to the far plane). Unreadable splits (not increasing, or not in game units): all the air seen.
 std::array<double, 2> AirRange(void* light, std::uint32_t i, std::uint32_t count, bool volumetric) {
     if (!volumetric || i > 2) return {0.0, 0.0};
-    if (i == 0) return {0.0, 1e7};  // the nearest cascade: all the air seen, from the camera out
     const auto& splits = static_cast<RE::BSShadowDirectionalLight*>(light)->GetShadowDirectionalLightRuntimeData();
     const bool last = i + 1 >= count;
+    if (i == 0) {
+        const double end = last ? 0.0 : splits.endSplitDistances[0];
+        const bool validEnd = !last && std::isfinite(end) && end > 1.0;
+        return {0.0, validEnd ? 1.1 * end : 1e7};
+    }
     const double start = std::min(splits.endSplitDistances[i - 1], splits.startSplitDistances[std::min<std::uint32_t>(i, 2)]),
                  end = last ? 0.0 : splits.endSplitDistances[i];
     const bool valid = std::isfinite(start) && start > 1.0 && (last || (std::isfinite(end) && end > start));
@@ -245,14 +324,18 @@ void MarkReceivers(std::uint32_t i, std::uint8_t* descriptor) {
     if (!(receiversValid >> i & 1)) return;
     auto* accumulator = At<std::uint8_t*>(descriptor, layout->descriptorAccumulator);
     if (!accumulator) return;
-    const auto shadowMaps = At<std::uint32_t>(accumulator, 0x160);
+    // The accumulator's shadow-map count and light bit, and the geometry's shader property: SE/AE +0x160/+0x164 and +0x128;
+    // Skyrim VR +0x188/+0x18C and +0x168 (Ghidra Combined: the registration of 0x13087D0).
+    const bool vrLayout = layout == &vr;
+    const auto shadowMaps = At<std::uint32_t>(accumulator, vrLayout ? 0x188 : 0x160);
     if (shadowMaps == 0 || shadowMaps == 0xFFFF) return;
-    const auto bit = At<std::uint32_t>(accumulator, 0x164);
+    const auto bit = At<std::uint32_t>(accumulator, vrLayout ? 0x18C : 0x164);
+    const auto propertyOffset = vrLayout ? 0x168u : 0x128u;
     const bool timed = timing.load(std::memory_order_relaxed);
     const auto begin = timed ? Ticks() : 0;
     if (timed) counters.marked[i] += receivers[i].size();
     for (const auto& object : receivers[i]) {
-        auto* property = At<std::uint8_t*>(object.get(), 0x128);
+        auto* property = At<std::uint8_t*>(object.get(), propertyOffset);
         if (!property) continue;
         if (auto* lightData = At<std::uint8_t*>(property, 0x70)) At<std::uint32_t>(lightData, 0x1C) |= bit;
     }
@@ -378,26 +461,24 @@ void CompareWithTiles(const receivers::Grid& grid, const receivers::LightView& l
 // or not into it at all by Present (an upscaler rendering a smaller frame or clearing the depth, a renderer replacing it); a
 // view of nothing but sky is rare and only costs the masks for that frame.
 std::atomic<std::uint32_t> depthReachColumns{}, depthReachRows{}, depthColumns{}, depthRows{};
-bool DepthSpansView(const receivers::Grid& grid) {
-    const float sky = grid.FarDepth();
-    std::uint32_t reachX = 0, reachY = 0;
-    bool bottom = false;
-    for (std::uint32_t r = 0; r < grid.rows; ++r)
-        for (std::uint32_t c = 0; c < grid.columns; ++c) {
-            const auto k = static_cast<std::size_t>(r) * grid.columns + c;
-            if (k >= grid.minDepth.size() || grid.minDepth[k] == sky) continue;
-            reachX = std::max(reachX, c + 1);
-            reachY = std::max(reachY, r + 1);
-            if (r + 1 == grid.rows) bottom = true;
-        }
-    depthReachColumns.store(reachX, std::memory_order_relaxed);
-    depthReachRows.store(reachY, std::memory_order_relaxed);
-    depthColumns.store(grid.columns, std::memory_order_relaxed);
-    depthRows.store(grid.rows, std::memory_order_relaxed);
-    return bottom;
+// Open Shaders' and Bottled Shaders' reversed depth (near 1, far 0) reverses the camera's view-projection with it: along
+// the view, its device depth falls with distance instead of rising. m: row vectors, as the camera cache holds it.
+bool ReversedDepth(const float m[16]) noexcept {
+    const double fx = m[3], fy = m[7], fz = m[11], fw = m[15];
+    const double length = std::sqrt(fx * fx + fy * fy + fz * fz);
+    if (!(length > 0.0)) return false;
+    const auto depthAt = [&](double viewDepth) {
+        const double s = (viewDepth - fw) / (length * length);
+        return (fx * s * m[2] + fy * s * m[6] + fz * s * m[10] + m[14]) / viewDepth;
+    };
+    return depthAt(100000.0) < depthAt(1000.0);
 }
 void BuildMasks(std::uint32_t count) {
-    masksReady = 0;
+    const auto clearMasks = [&] {
+        masksReady = 0;
+        masksSafe = false;
+        lastMaskFrame = 0;
+    };
     // The rest and the pause are decided every frame before anything else: while either holds, nothing is captured, so
     // waiting for a fresh capture first would never end them.
     // The masks cost the graphics card ~0.2 ms a frame and the processor a little; they pay where the processor sets the
@@ -405,23 +486,22 @@ void BuildMasks(std::uint32_t count) {
     // and nothing is captured; below 10% they work again.
     if (const double wait = frames::WaitShare(); wait >= 0.0) gpuBound = gpuBound ? wait > 0.10 : wait > 0.15;
     if (gpuBound && GetSettings().receiverMask == 2) {
+        clearMasks();
         ++counters.maskGpuBoundFrames;
         capturePaused.store(true, std::memory_order_relaxed);
         return;
     }
     capturePaused.store(maskPause > 3, std::memory_order_relaxed);
     if (maskPause) {
+        clearMasks();
         --maskPause;
         ++counters.maskPausedFrames;
         return;
     }
-    const bool probing = probeMasks;
-    receivers::Grid grid;
-    if (!receivers::Latest(grid)) return;
+    const auto latestFrame = receivers::LatestFrame();
     const auto now = presentCount.load(std::memory_order_relaxed);
-    if (grid.frame + 3 < now) return;
-    if (!DepthSpansView(grid)) {
-        ++counters.maskPartialFrames;
+    if (!latestFrame || latestFrame + 3 < now) {
+        clearMasks();
         return;
     }
     masksSafe = false;
@@ -429,18 +509,64 @@ void BuildMasks(std::uint32_t count) {
         Pose then{};
         {
             std::scoped_lock guard(poseLock);
-            then = poses[grid.frame % poses.size()];
+            then = poses[latestFrame % poses.size()];
         }
         const auto eye = camera->world.translate;
         const auto axis = ViewAxis(const_cast<RE::NiCamera*>(camera));
-        const double moved = std::sqrt(static_cast<double>((eye.x - then.eye.x) * (eye.x - then.eye.x) + (eye.y - then.eye.y) * (eye.y - then.eye.y) +
-                                                       (eye.z - then.eye.z) * (eye.z - then.eye.z)));
+        const double dx = static_cast<double>(eye.x) - then.eye.x, dy = static_cast<double>(eye.y) - then.eye.y,
+                     dz = static_cast<double>(eye.z) - then.eye.z;
         const double turned = static_cast<double>(axis.x * then.axis.x + axis.y * then.axis.y + axis.z * then.axis.z);
-        masksSafe = then.frame == grid.frame && moved <= 8.0 && turned >= 0.99996;  // 8 units, half a degree
+        masksSafe = then.frame == latestFrame && dx * dx + dy * dy + dz * dz <= 64.0 && turned >= 0.99996;  // 8 units, half a degree
     }
-    // While the camera moves nothing is left out: nothing is built or tested either.
+    // While the camera moves nothing is left out: skip copying the grid or building masks.
     if (!masksSafe && GetSettings().receiverMask == 2) {
+        clearMasks();
         ++counters.maskMovingFrames;
+        return;
+    }
+    const bool probing = probeMasks;
+    if (latestFrame == lastMaskFrame && masksReady && !probing) {
+        if (++maskWindowFrames >= 60) {
+            if (maskWindowTested && maskWindowLeft * 50 < maskWindowTested) maskPause = 240;
+            maskWindowFrames = 0;
+            maskWindowTested = maskWindowLeft = 0;
+        }
+        return;
+    }
+    static receivers::Grid grid;
+    const bool needTiles = probing || !GetSettings().labGpuAir;
+    if (!receivers::Latest(grid, needTiles) || grid.frame + 3 < now) {
+        clearMasks();
+        return;
+    }
+    if (grid.frame != latestFrame) {  // a newer frame published between LatestFrame() and Latest(): re-check camera motion
+        masksSafe = false;
+        if (const auto* camera = RE::Main::WorldRootCamera()) {
+            Pose then{};
+            {
+                std::scoped_lock guard(poseLock);
+                then = poses[grid.frame % poses.size()];
+            }
+            const auto eye = camera->world.translate;
+            const auto axis = ViewAxis(const_cast<RE::NiCamera*>(camera));
+            const double dx = static_cast<double>(eye.x) - then.eye.x, dy = static_cast<double>(eye.y) - then.eye.y,
+                         dz = static_cast<double>(eye.z) - then.eye.z;
+            const double turned = static_cast<double>(axis.x * then.axis.x + axis.y * then.axis.y + axis.z * then.axis.z);
+            masksSafe = then.frame == grid.frame && dx * dx + dy * dy + dz * dz <= 64.0 && turned >= 0.99996;
+        }
+        if (!masksSafe && GetSettings().receiverMask == 2) {
+            clearMasks();
+            ++counters.maskMovingFrames;
+            return;
+        }
+    }
+    depthReachColumns.store(grid.reachColumns, std::memory_order_relaxed);
+    depthReachRows.store(grid.reachRows, std::memory_order_relaxed);
+    depthColumns.store(grid.columns, std::memory_order_relaxed);
+    depthRows.store(grid.rows, std::memory_order_relaxed);
+    if (!grid.bottomSpans) {
+        clearMasks();
+        ++counters.maskPartialFrames;
         return;
     }
     if (++maskWindowFrames >= 60) {
@@ -448,6 +574,8 @@ void BuildMasks(std::uint32_t count) {
         maskWindowFrames = 0;
         maskWindowTested = maskWindowLeft = 0;
     }
+    masksReady = 0;
+    lastMaskFrame = 0;
     const bool timedBuild = timing.load(std::memory_order_relaxed);
     const auto buildBegin = timedBuild ? Ticks() : 0;
     // Volumetric lighting samples cascades 0 to 2 in the air before the first surface, each beyond the split before it
@@ -462,6 +590,7 @@ void BuildMasks(std::uint32_t count) {
         if (timedBuild) counters.maskBuildTicks += static_cast<std::uint64_t>(Ticks() - buildBegin);
         return;
     }
+    if (!grid.cellsHaveAir && !needTiles) receivers::Latest(grid, true);  // air shader failed or unavailable: fetch tiles for CPU air
     for (std::uint32_t i = then.first; i < count && i < maxCascades; ++i) {
         const auto k = i - then.first;
         if (k >= then.count || k >= grid.cellCount) break;
@@ -480,19 +609,93 @@ void BuildMasks(std::uint32_t count) {
             ++counters.maskBuilt[i];
         }
     }
+    if (masksReady) lastMaskFrame = grid.frame;
     if (probing) probeMasks = false;
     if (timedBuild) counters.maskBuildTicks += static_cast<std::uint64_t>(Ticks() - buildBegin);
 }
 void ResetLocked() {
     cadence.Reset();
     for (auto& r : receivers) r.clear();
+    for (auto& a : cascadeActors) a.clear();
     receiversValid = 0;
+    masksReady = 0;
+    masksSafe = false;
+    lastMaskFrame = 0;
     for (auto& s : snapshots) s.valid = false;
     planned = false;
     kept = 0;
     culled = 0;
     ++counters.resets;
 }
+RE::NiAVObject* ActorRoot(RE::NiAVObject* object) noexcept {
+    auto* geo = object->AsGeometry();
+    if (!geo || !geo->GetGeometryRuntimeData().skinInstance) return nullptr;
+    RE::NiAVObject* cur = object->parent;
+    for (int depth = 0; cur && depth < 4; ++depth, cur = cur->parent)
+        if (cur->AsFadeNode()) return cur;
+    return object->parent ? object->parent : object;
+}
+void TrackActor(RE::NiAVObject* object) {
+    if (!captureActors || !object || captureActors->size() >= maxTrackedActors) return;
+    auto* root = ActorRoot(object);
+    if (!root) return;
+    if (!captureActors->empty() && captureActors->back().node.get() == root) return;
+    for (const auto& entry : *captureActors)
+        if (entry.node.get() == root) return;
+    const auto& t = root->world.translate;
+    captureActors->push_back({RE::NiPointer<RE::NiAVObject>(root), {t.x, t.y, t.z}});
+}
+std::uint32_t ActorRecededMask(std::uint32_t count) noexcept {
+    if (!GetSettings().redrawMovingActors || !Finite(view.eye)) return 0;
+    std::uint32_t mask = 0;
+    for (std::uint32_t i = 0; i < count && i < maxCascades; ++i) {
+        if (!snapshots[i].valid || cascadeActors[i].empty()) continue;
+        for (const auto& actor : cascadeActors[i]) {
+            auto* node = actor.node.get();
+            if (!node || !node->parent || node->GetAppCulled()) continue;
+            const auto& t = node->world.translate;
+            const Vec3 now{t.x, t.y, t.z};
+            if (DistanceSquared(view.eye, now) > maxActorCheckDistanceSq) continue;
+            if (ActorReceded(actor.drawn, now, view.sun[i], actorAdvanceThreshold)) {
+                mask |= 1u << i;
+                break;
+            }
+        }
+    }
+    return mask;
+}
+std::array<std::uintptr_t, 4> EyeStorage(void* camera) noexcept {
+    return {At<std::uintptr_t>(camera, vrFrustumBuffer), At<std::uintptr_t>(camera, vrEyeFrusta), At<std::uintptr_t>(camera, vrEyePositions),
+            At<std::uintptr_t>(camera, vrEyeRotations)};
+}
+std::array<std::uint32_t, 3> EyeCounts(void* camera) noexcept {
+    return {At<std::uint32_t>(camera, vrEyeFrusta + 0x10), At<std::uint32_t>(camera, vrEyePositions + 0x10), At<std::uint32_t>(camera, vrEyeRotations + 0x10)};
+}
+VrEyes SaveEyes(void* camera) noexcept {
+    VrEyes e;
+    if (!camera) return e;
+    e.storage = EyeStorage(camera);
+    e.counts = EyeCounts(camera);
+    const auto& [buffer, frusta, positions, rotations] = e.storage;
+    const auto& [nFrusta, nPositions, nRotations] = e.counts;
+    if (!buffer || !frusta || nFrusta < 1 || nFrusta > 2 || nPositions > 2 || nRotations > 2 || (nPositions && !positions) || (nRotations && !rotations))
+        return e;
+    std::memcpy(e.buffer.data(), reinterpret_cast<const void*>(buffer), frustumBytes);
+    std::memcpy(e.frusta.data(), reinterpret_cast<const void*>(frusta), nFrusta * frustumBytes);
+    if (nPositions) std::memcpy(e.positions.data(), reinterpret_cast<const void*>(positions), nPositions * positionBytes);
+    if (nRotations) std::memcpy(e.rotations.data(), reinterpret_cast<const void*>(rotations), nRotations * rotationBytes);
+    e.valid = true;
+    return e;
+}
+// The camera still holds the same eye storage as when it was saved (a load or a rebuilt camera gives new arrays).
+bool EyesMatch(void* camera, const VrEyes& e) noexcept { return camera && e.valid && EyeStorage(camera) == e.storage && EyeCounts(camera) == e.counts; }
+void RestoreEyes(const VrEyes& e) noexcept {  // into the storage EyesMatch checked
+    std::memcpy(reinterpret_cast<void*>(e.storage[0]), e.buffer.data(), frustumBytes);
+    std::memcpy(reinterpret_cast<void*>(e.storage[1]), e.frusta.data(), e.counts[0] * frustumBytes);
+    if (e.counts[1]) std::memcpy(reinterpret_cast<void*>(e.storage[2]), e.positions.data(), e.counts[1] * positionBytes);
+    if (e.counts[2]) std::memcpy(reinterpret_cast<void*>(e.storage[3]), e.rotations.data(), e.counts[2] * rotationBytes);
+}
+
 void Save(void* light, std::uint32_t i) {
     auto* descriptor = Descriptor(light, i);
     auto* camera = CameraOf(descriptor);
@@ -509,6 +712,30 @@ void Save(void* light, std::uint32_t i) {
     }
     CopyCamera(s.cameraBytes.data(), static_cast<const std::uint8_t*>(camera), true);
     if (camera2) CopyCamera(s.camera2Bytes.data(), static_cast<const std::uint8_t*>(camera2), true);
+    if (layout == &vr) {  // a VR camera is kept only together with its eye frusta, positions and rotations
+        s.eyes = SaveEyes(camera);
+        s.eyes2 = camera2 ? SaveEyes(camera2) : VrEyes{};
+        s.valid = s.eyes.valid && (!camera2 || s.eyes2.valid);
+    }
+}
+// Skyrim VR, before a kept cascade's drained render: its cameras as they drew the kept map, eye data included. The cull
+// before it ran with this frame's cameras, so the cascade's receivers are this frame's. False when a camera's eye storage
+// changed: the cascade then draws.
+bool RestoreVrCameras(void* light, std::uint32_t i) {
+    auto* descriptor = Descriptor(light, i);
+    auto* camera = CameraOf(descriptor);
+    auto* camera2 = Camera2Of(descriptor);
+    const auto& s = snapshots[i];
+    if (!camera || reinterpret_cast<std::uintptr_t>(camera) != s.camera || reinterpret_cast<std::uintptr_t>(camera2) != s.camera2 || !EyesMatch(camera, s.eyes) ||
+        (camera2 && !EyesMatch(camera2, s.eyes2)))
+        return false;
+    CopyCamera(static_cast<std::uint8_t*>(camera), s.cameraBytes.data(), false);
+    RestoreEyes(s.eyes);
+    if (camera2) {
+        CopyCamera(static_cast<std::uint8_t*>(camera2), s.camera2Bytes.data(), false);
+        RestoreEyes(s.eyes2);
+    }
+    return true;
 }
 // The kept matrix, clip planes, units per texel and port, written back after a drained render recomputed them.
 void RestoreDescriptor(void* light, std::uint32_t i) {
@@ -534,8 +761,43 @@ void Restore(void* light, std::uint32_t i) {
     if (camera2 && reinterpret_cast<std::uintptr_t>(camera2) == s.camera2) CopyCamera(static_cast<std::uint8_t*>(camera2), s.camera2Bytes.data(), false);
 }
 
+// Skyrim VR: the live-tracked headset node (PlayerCharacter VR node data, HmdNode): its world rotation and position follow
+// the head, which the world camera's own transform does not.
+void HeadView(std::array<float, 9>& rotation, Vec3& eye) {
+    auto* player = RE::PlayerCharacter::GetSingleton();
+    const auto* nodes = player ? player->GetVRNodeData() : nullptr;
+    const RE::NiAVObject* head = nodes ? nodes->HmdNode.get() : nullptr;
+    if (!head) return;
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(head);
+    std::array<float, 9> r{};
+    Vec3 p{};
+    std::memcpy(r.data(), bytes + 0x7C, sizeof(r));
+    std::memcpy(&p, bytes + 0xA0, sizeof(p));
+    for (const float v : r)
+        if (!std::isfinite(v)) return;
+    if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return;
+    rotation = r;
+    eye = p;
+}
+
+// Diagnostics on VR: the yaw the cascade plan used, and the world camera's and the headset node's own yaw right now.
+std::string VrViewNote() {
+    const auto yaw = [](const std::uint8_t* object) {
+        float r[9]{};
+        std::memcpy(r, object + 0x7C, sizeof(r));
+        return std::atan2(r[1], r[0]) * 57.29578f;
+    };
+    float camera = NAN, head = NAN;
+    if (const auto* c = RE::Main::WorldRootCamera()) camera = yaw(reinterpret_cast<const std::uint8_t*>(c));
+    if (auto* player = RE::PlayerCharacter::GetSingleton())
+        if (const auto* nodes = player->GetVRNodeData(); nodes && nodes->HmdNode) head = yaw(reinterpret_cast<const std::uint8_t*>(nodes->HmdNode.get()));
+    return std::format("; VR copies while draining {}, left out {}; plan yaw {:.1f}, world camera yaw {:.1f}, headset yaw {:.1f} deg", vrCopiesSeen.exchange(0), vrCopiesSkipped.exchange(0),
+                       std::atan2(view.rotation[1], view.rotation[0]) * 57.29578f, camera, head);
+}
+
 void BuildView(void* light, std::uint32_t count) {
     view = {};
+    viewInterior = false;
     view.light = reinterpret_cast<std::uintptr_t>(light);
     view.count = count;
     view.frameMs = frameMs;
@@ -545,22 +807,16 @@ void BuildView(void* light, std::uint32_t count) {
         std::memcpy(&view.eye, bytes + 0xA0, sizeof(view.eye));
         std::memcpy(view.frustum.data(), bytes + layout->cameraFrustum, sizeof(view.frustum));
         view.orthographic = bytes[layout->cameraFrustum + 0x18] != 0;
+        // Skyrim VR: the world camera's own transform does not follow the headset (2026-11-29 lab: its yaw stayed put while
+        // the view swung), the headset node does, so turning or moving the head counts as a turn or a move.
+        if (layout == &vr && GetSettings().labVrEyeView) HeadView(view.rotation, view.eye);
     } else {
         view.eye = {std::numeric_limits<float>::quiet_NaN(), 0, 0};
     }
     if (const auto* player = RE::PlayerCharacter::GetSingleton()) {
         const auto* cell = player->GetParentCell();
-        view.cell = cell && cell->IsInteriorCell() ? reinterpret_cast<std::uintptr_t>(cell) : reinterpret_cast<std::uintptr_t>(player->GetWorldspace());
-    }
-    for (std::uint32_t i = 0; i < count; ++i) {
-        auto* descriptor = Descriptor(light, i);
-        auto* camera = CameraOf(descriptor);
-        view.cameras[i] = reinterpret_cast<std::uintptr_t>(camera);
-        view.accumulators[i] = At<std::uintptr_t>(descriptor, layout->descriptorAccumulator);
-        view.slots[i] = static_cast<std::uint64_t>(static_cast<std::uint32_t>(At<std::int32_t>(descriptor, layout->descriptorTarget))) << 32 |
-                        At<std::uint32_t>(descriptor, layout->descriptorSlice);
-        view.sun[i] = camera ? ViewAxis(camera) : Vec3{std::numeric_limits<float>::quiet_NaN(), 0, 0};
-        view.splitEnds[i] = i < 3 ? At<float>(light, layout->lightSplitEnds + i * 4) : 0.0f;
+        viewInterior = cell && cell->IsInteriorCell();
+        view.cell = viewInterior ? reinterpret_cast<std::uintptr_t>(cell) : reinterpret_cast<std::uintptr_t>(player->GetWorldspace());
     }
     // Mods such as Shadow Boost change the shadow distance at run time; the last cascade ends there.
     static RE::Setting* const shadowDistance = [] {
@@ -570,13 +826,24 @@ void BuildView(void* light, std::uint32_t count) {
         return found ? found : settings ? settings->GetSetting("fShadowDistance:Display") : nullptr;
     }();
     view.shadowDistance = shadowDistance ? shadowDistance->GetFloat() : 0.0f;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        auto* descriptor = Descriptor(light, i);
+        auto* camera = CameraOf(descriptor);
+        view.cameras[i] = reinterpret_cast<std::uintptr_t>(camera);
+        view.accumulators[i] = At<std::uintptr_t>(descriptor, layout->descriptorAccumulator);
+        view.slots[i] = static_cast<std::uint64_t>(static_cast<std::uint32_t>(At<std::int32_t>(descriptor, layout->descriptorTarget))) << 32 |
+                        At<std::uint32_t>(descriptor, layout->descriptorSlice);
+        view.sun[i] = camera ? ViewAxis(camera) : Vec3{std::numeric_limits<float>::quiet_NaN(), 0, 0};
+        view.splitEnds[i] = i < 3 ? At<float>(light, layout->lightSplitEnds + i * 4) : view.shadowDistance;
+    }
 }
 
 // [Lab] GpuTimer: the GPU means of the window that just ended, for the toggle's log line.
-std::string GpuWindow() {
+std::string GpuWindowText() {
     const auto t = gpu::Take();
     if (!GetSettings().labGpuTimer || !t.frames) return {};
-    return std::format("; GPU: shadow maps {:.3f} ms/frame, {:.3f} ms from frame to frame ({} frames)", t.shadowMs, t.frameMs, t.frames);
+    return std::format("; GPU: busy {:.3f} ms/frame, shadow maps {:.3f} ms/frame (lamps {:.3f}, {:.1f} lamp maps), {:.3f} ms from frame to frame ({} frames{})",
+                       t.busyMs, t.shadowMs, t.lampMs, t.lampMaps, t.frameMs, t.frames, t.untimedMaps ? std::format(", {} maps on another thread", t.untimedMaps) : std::string{});
 }
 void ApplyToggle(std::chrono::steady_clock::time_point now) {
     ++windowFrames;
@@ -586,9 +853,11 @@ void ApplyToggle(std::chrono::steady_clock::time_point now) {
     if (seconds > 0.0 && windowFrames > 1)
         logger::info("Development toggle: staggered cascades {} after a window with them {}: {} frames in {:.2f} s, {:.2f} ms/frame ({:.1f} FPS){}",
                      was ? "off" : "on", was ? "on" : "off", windowFrames, seconds, seconds * 1000.0 / windowFrames, windowFrames / seconds,
-                     GpuWindow());
-    else
+                     GpuWindowText());
+    else {
+        gpu::Take();  // the frames before the first window (menus, loading) are not part of any window
         logger::info("Development toggle: staggered cascades {}", was ? "off" : "on");
+    }
     liveEnabled.store(!was);
     receiversValid = 0;
     windowFrames = 0;
@@ -604,9 +873,10 @@ void Report(const Settings& s) {
         for (std::size_t r = 0; r < c.refused.size(); ++r)
             if (c.refused[r]) refused += std::format(" {} {}", refusalNames[r], c.refused[r]);
         logger::info("Cascades over {} frames: kept near {} mid {} far {} empty {}; culls skipped {}, renders skipped {}; refused:{}; "
-                     "foreign sun-map draws {}, resets {}; {} cascades, {:.2f} ms/frame",
+                     "foreign sun-map draws {}, resets {}; {} cascades, {:.2f} ms/frame{}",
                      c.frames, c.keptNear, c.keptMid, c.keptFar, c.keptEmpty, c.cullsSkipped, c.rendersSkipped, refused.empty() ? " none" : refused,
-                     c.foreign, c.resets, view.count, frameMs);
+                     c.foreign, c.resets, view.count, frameMs,
+                     layout == &vr ? VrViewNote() : std::string{});
         if (c.frames) {
             std::string costs;
             for (std::uint32_t i = 0; i < view.count; ++i)
@@ -624,8 +894,9 @@ void Report(const Settings& s) {
                                         c.maskApplied[i], airRange[i][0], airRange[i][1]);
                 if (auto* sunLight = reinterpret_cast<RE::BSShadowDirectionalLight*>(planLight)) {
                     const auto& sp = sunLight->GetShadowDirectionalLightRuntimeData();
+                    const auto vf = volumetricFrame.load(std::memory_order_relaxed);
                     mask += std::format("; volumetric lighting {}; split distances start {:.0f} {:.0f} {:.0f} end {:.0f} {:.0f} {:.0f}",
-                                        volumetricFrame.load() + 30 >= presentCount.load() ? "drawn" : "not drawn", sp.startSplitDistances[0],
+                                        vf != 0 && vf + 30 >= presentCount.load(std::memory_order_relaxed) ? "drawn" : "not drawn", sp.startSplitDistances[0],
                                         sp.startSplitDistances[1], sp.startSplitDistances[2], sp.endSplitDistances[0], sp.endSplitDistances[1],
                                         sp.endSplitDistances[2]);
                 }
@@ -637,7 +908,7 @@ void Report(const Settings& s) {
                                     TickMs(c.maskBuildTicks) / c.frames, c.maskPausedFrames, c.maskGpuBoundFrames, c.maskMovingFrames, c.frames,
                                     100.0 * std::max(frames::WaitShare(), 0.0), captureCounts[7].exchange(0), captureCounts[0].exchange(0),
                                     captureCounts[1].exchange(0), captureCounts[2].exchange(0), captureCounts[3].exchange(0),
-                                    captureCounts[4].exchange(0), captureCounts[5].exchange(0), captureCounts[6].load(), captureCounts[8].exchange(0),
+                                    captureCounts[4].exchange(0), captureCounts[5].exchange(0), captureCounts[6].exchange(0), captureCounts[8].exchange(0),
                                     planScale.load(), presentScale.load());
                 double tileMs = 0.0, cellMs = 0.0, airMs = 0.0;
                 std::uint32_t captures = 0;
@@ -692,13 +963,17 @@ void PlanLocked(void* light) {
                      cs ? "Community Shaders" : enb ? "ENB" : "Skyrim Upscaler");
         return !forced;
     }();
-    if (s.receiverMask && !masksBlocked && liveEnabled) {
+    maskAvailable.store(s.receiverMask == 2 && !masksBlocked, std::memory_order_relaxed);
+    if (s.receiverMask && !masksBlocked && !frames::Installed()) frames::Install();
+    if (s.receiverMask && !masksBlocked && liveEnabled && maskLive.load(std::memory_order_relaxed)) {
         FrameViews views{};
         views.first = s.labMaskNearest ? 0u : 1u;
+        const auto vf = volumetricFrame.load(std::memory_order_relaxed);
+        const bool volActive = vf != 0 && vf + 30 >= presentCount.load(std::memory_order_relaxed);
         for (std::uint32_t i = views.first; i < count && i < maxCascades && views.count < receivers::cellCascades; ++i) {
             auto* camera = CameraOf(Descriptor(light, i));
             if (!camera || !CascadeLightView(camera, views.views[views.count])) break;
-            views.air[views.count] = AirRange(light, i, count, volumetricFrame.load(std::memory_order_relaxed) + 30 >= presentCount.load(std::memory_order_relaxed));
+            views.air[views.count] = AirRange(light, i, count, volActive);
             ++views.count;
         }
         if (const auto* state = RE::BSGraphics::State::GetSingleton()) {
@@ -716,12 +991,18 @@ void PlanLocked(void* light) {
         }
         BuildMasks(count);
     } else {
+        masksReady = 0;
+        masksSafe = false;
+        lastMaskFrame = 0;
         std::scoped_lock guard(viewsLock);
         currentViews.count = 0;
     }
-    drainMode = vrAccumulateFirst && vrDrain;
+    drainMode = vrAccumulateFirst && vrDrain && !s.labVrSkip;
     drainMask = drainMode ? ~0u : 0u;
-    if (!liveEnabled || !s.cascadeCadence || threadsDiffer || (vrAccumulateFirst && !vrDrain)) {
+    // Interiors draw every cascade every frame. Renderers that light caves with the sun (Community Shaders' Interior Sun)
+    // change the sun's cull list from frame to frame, so a kept cascade's receivers go stale; the gain indoors is small.
+    if (!liveEnabled || !cascadesLive.load(std::memory_order_relaxed) || threadsDiffer || (vrAccumulateFirst && !s.labVrSkip) ||
+        (viewInterior && !s.labInteriorCadence)) {
         cadence.Plan(s.cadence, view);  // keeps its frame count and cascade count current
         cadence.TakeRefusals();
         cadence.Forget(~0u);
@@ -744,6 +1025,7 @@ void PlanLocked(void* light) {
         return;
     }
     drainMask = ~0u;
+    view.actorRecededMask = ActorRecededMask(count);
     auto keep = cadence.Plan(rules, view);
     std::uint32_t empty = 0;
     if (s.skipEmptyCascades) {
@@ -758,11 +1040,20 @@ void PlanLocked(void* light) {
             keep &= ~(1u << i);
             continue;
         }
+        // Skyrim VR: the kept cascade culls with this frame's cameras, and its cameras, eye data included, are restored
+        // just before its drained render. A plan-time restore of the camera object alone left this frame's frustum in the
+        // eye arrays under the kept transform: a camera that matched neither frame.
+        if (layout == &vr) {
+            auto* descriptor = Descriptor(light, i);
+            auto* camera2 = Camera2Of(descriptor);
+            if (!EyesMatch(CameraOf(descriptor), snapshots[i].eyes) || (camera2 && !EyesMatch(camera2, snapshots[i].eyes2))) keep &= ~(1u << i);
+            continue;
+        }
         Restore(light, i);
     }
     // The middle and far cascades skip their cull when their last cull's receivers are recorded; the nearest and inner
     // ones always gather (skipping the gather this close to the player coincided with two crashes in testing).
-    if (markHooks && !drainMode && marksLive.load(std::memory_order_relaxed)) {
+    if ((markHooks || (vrAccumulateFirst && s.labVrSkip)) && !drainMode && marksLive.load(std::memory_order_relaxed)) {
         for (std::uint32_t c = count >= 3 ? count - 2 : 1; c < count; ++c)
             if (receiversValid >> c & 1) drainMask &= ~(1u << c);
     }
@@ -801,11 +1092,13 @@ void CullThunk(void* light, std::uint8_t* descriptor, std::uint32_t* count, void
     const int i = CascadeOf(light, descriptor);
     FirstCall(cullSeen, "Sun cascade cull", i);
     if (i < 0) return originalCull(light, descriptor, count, fullFrustum, index);
-    bool skip = false;
+    bool skip = false, record = false, trackActors = false, shouldMask = false, vrSkipList = false;
+    std::size_t reserveHint = 0;
     {
         std::scoped_lock guard(lock);
         if (i == 0) PlanLocked(light);
-        skip = planned && reinterpret_cast<std::uintptr_t>(light) == planLight && (kept >> i & 1) && !(drainMask >> i & 1);
+        const bool samePlan = planned && reinterpret_cast<std::uintptr_t>(light) == planLight;
+        skip = samePlan && (kept >> i & 1) && !(drainMask >> i & 1);
         if (skip) {
             pending |= 1u << i;
             culled &= ~(1u << i);
@@ -813,32 +1106,88 @@ void CullThunk(void* light, std::uint8_t* descriptor, std::uint32_t* count, void
             MarkReceivers(static_cast<std::uint32_t>(i), descriptor);
         } else {
             pending &= ~(1u << i);
-            if (planned && reinterpret_cast<std::uintptr_t>(light) == planLight) culled |= 1u << i;
+            if (samePlan) culled |= 1u << i;
+            const auto& s = GetSettings();
+            const bool live = liveEnabled.load(std::memory_order_relaxed);
+            const bool cadenceOn = live && cascadesLive.load(std::memory_order_relaxed) && (!viewInterior || s.labInteriorCadence) && samePlan;
+            record = markHooks && cadenceOn && marksLive.load(std::memory_order_relaxed) && view.count >= 2 &&
+                     static_cast<std::uint32_t>(i) >= (view.count >= 3 ? view.count - 2 : 1u);
+            if (record) reserveHint = receivers[i].size() + 64;
+            const bool canNearWait = s.cadence.nearInterval >= 2 || s.cadence.nearMaxAgeMs > 0.0f || s.crunchyBiscuit007 || s.labToggleNearAge;
+            trackActors = markHooks && s.redrawMovingActors && cadenceOn && !(kept >> i & 1) && (i > 0 || canNearWait);
+            shouldMask = (i > 0 || s.labMaskNearest) && s.receiverMask && live && maskLive.load(std::memory_order_relaxed) &&
+                         (masksReady >> i & 1) && (masksSafe || s.receiverMask == 1);
+            vrSkipList = vrAccumulateFirst && s.labVrSkip && i > 0 && samePlan;
         }
     }
     if (skip) {
+        // Skyrim VR with early accumulation registers each accumulator's object list (+0xC0, count +0xD0) into its batches in
+        // chunks (0x13087D0, twice a frame), after the culls: a skipped cull would leave last frame's list there to be
+        // registered again into batches that still hold it, which links a pass into itself and hangs the draw (the cycle
+        // Community Shaders Expanded's VR batch fix suppresses). Its list is emptied instead.
+        if (vrAccumulateFirst && GetSettings().labVrSkip)
+            if (auto* accumulator = At<std::uint8_t*>(descriptor, layout->descriptorAccumulator)) At<std::uint32_t>(accumulator, 0xD0) = 0;
         if (count) ++*count;
         return;
     }
     std::vector<RE::NiPointer<RE::NiAVObject>> recorded;
-    const bool record = markHooks && liveEnabled.load(std::memory_order_relaxed) && view.count >= 2 && static_cast<std::uint32_t>(i) >= (view.count >= 3 ? view.count - 2 : 1u) &&
-                        reinterpret_cast<std::uintptr_t>(light) == planLight;
     if (record) {
-        recorded.reserve(receivers[i].size() + 64);
+        recorded.reserve(reserveHint);
         capture = &recorded;
+    }
+    std::vector<TrackedActor> recordedActors;
+    if (trackActors) {
+        recordedActors.reserve(16);
+        captureActors = &recordedActors;
     }
     const bool timedCull = timing.load(std::memory_order_relaxed);
     const auto begin = timedCull ? Ticks() : 0;
-    if ((i > 0 || GetSettings().labMaskNearest) && GetSettings().receiverMask && liveEnabled.load(std::memory_order_relaxed)) maskCascade = i;
+    if (shouldMask) {
+        cullMaskTested = cullMaskRejected = cullMaskApplied = 0;
+        maskCascade = i;
+    }
     originalCull(light, descriptor, count, fullFrustum, index);
     maskCascade = -1;
-    if (timedCull) counters.cullTicks[i] += static_cast<std::uint64_t>(Ticks() - begin);
-    if (record) {
-        capture = nullptr;
+    capture = nullptr;
+    captureActors = nullptr;
+    const auto cullElapsed = timedCull ? static_cast<std::uint64_t>(Ticks() - begin) : 0;
+    if (record || trackActors || shouldMask || timedCull) {
         std::scoped_lock guard(lock);
-        receivers[i] = std::move(recorded);
-        receiversValid |= 1u << i;
+        if (timedCull) counters.cullTicks[i] += cullElapsed;
+        if (shouldMask) {
+            counters.maskTested[i] += cullMaskTested;
+            counters.maskRejected[i] += cullMaskRejected;
+            counters.maskApplied[i] += cullMaskApplied;
+            maskWindowTested += cullMaskTested;
+            maskWindowLeft += cullMaskApplied;
+        }
+        if (planned && reinterpret_cast<std::uintptr_t>(light) == planLight) {
+            if (record) {
+                receivers[i].swap(recorded);  // old NiPointers are released after lock drops
+                receiversValid |= 1u << i;
+            }
+            if (trackActors) cascadeActors[i].swap(recordedActors);
+        }
     }
+    // Skyrim VR with early accumulation ([Lab] VrSkip): the cull only lists the cascade's objects (accumulator +0xC0, 16-byte
+    // entries, count +0xD0) and 0x13087D0 registers and marks them later; that list is the cascade's receivers, kept for
+    // the frames whose cull is skipped.
+    if (vrSkipList)
+        if (auto* accumulator = At<std::uint8_t*>(descriptor, layout->descriptorAccumulator)) {
+            const auto listed = At<std::uint32_t>(accumulator, 0xD0);
+            auto* entries = At<std::uint8_t*>(accumulator, 0xC0);
+            std::vector<RE::NiPointer<RE::NiAVObject>> listedObjects;
+            listedObjects.reserve(listed);
+            for (std::uint32_t k = 0; entries && k < listed; ++k)
+                if (auto* object = At<RE::NiAVObject*>(entries, k * 0x10)) listedObjects.emplace_back(object);
+            {
+                std::scoped_lock guard(lock);
+                if (planned && reinterpret_cast<std::uintptr_t>(light) == planLight) {
+                    receivers[i].swap(listedObjects);
+                    receiversValid |= 1u << i;
+                }
+            }
+        }
 }
 
 void RenderBody(void* light, std::uint8_t* descriptor, std::uint32_t* count, std::uint32_t flags) {
@@ -853,12 +1202,14 @@ void RenderBody(void* light, std::uint8_t* descriptor, std::uint32_t* count, std
                 ++counters.foreign;
             }
         }
+        lamps::FitMapArea(descriptor);
         if (lamps::Render(light, descriptor, count, flags, originalRender)) return;
         return originalRender(light, descriptor, count, flags);
     }
     const int i = CascadeOf(light, descriptor);
     FirstCall(renderSeen, "Shadow map render", i);
     if (i < 0) {  // the sun's focus shadows draw into the lamps' slices
+        lamps::FitSunFocusMap(descriptor);
         originalRender(light, descriptor, count, flags);
         lamps::Written(descriptor);
         return;
@@ -879,6 +1230,11 @@ void RenderBody(void* light, std::uint8_t* descriptor, std::uint32_t* count, std
         skip = (pending >> i & 1) && reinterpret_cast<std::uintptr_t>(light) == planLight;
         if (skip) ++counters.rendersSkipped;
         drain = !skip && (drainMask >> i & 1) && (kept >> i & 1) && reinterpret_cast<std::uintptr_t>(light) == planLight && snapshots[i].valid;
+        if (drain && layout == &vr && !RestoreVrCameras(light, static_cast<std::uint32_t>(i))) {
+            drain = false;  // a camera's eye storage changed since it drew: this frame's cull stands, so it draws now
+            kept &= ~(1u << i);
+            cadence.Forget(1u << i);
+        }
         if (drain) {
             ++counters.rendersSkipped;
             culled &= ~(1u << i);
@@ -888,14 +1244,17 @@ void RenderBody(void* light, std::uint8_t* descriptor, std::uint32_t* count, std
         auto& clear = At<std::uint8_t>(descriptor, layout->descriptorClear);
         const auto wasClear = clear;
         clear = 0;
+        if (layout == &vr && GetSettings().labVrCopyGuard) drainSlice = At<std::uint32_t>(descriptor, layout->descriptorSlice);
         draining = true;
         const bool timedDrain = timing.load(std::memory_order_relaxed);
         const auto drainBegin = timedDrain ? Ticks() : 0;
         originalRender(light, descriptor, count, flags);
-        if (timedDrain) counters.drainTicks[i] += static_cast<std::uint64_t>(Ticks() - drainBegin);
+        const auto drainElapsed = timedDrain ? static_cast<std::uint64_t>(Ticks() - drainBegin) : 0;
         draining = false;
+        drainSlice = ~0u;
         clear = wasClear;
         std::scoped_lock guard(lock);
+        if (timedDrain) counters.drainTicks[i] += drainElapsed;
         RestoreDescriptor(light, static_cast<std::uint32_t>(i));
         return;
     }
@@ -909,12 +1268,17 @@ void RenderBody(void* light, std::uint8_t* descriptor, std::uint32_t* count, std
     if (!(flags & volumetricPass)) lamps::SetSunCascadeDraw(i);
     if (!lamps::RenderSun(light, descriptor, i, count, flags, originalRender)) originalRender(light, descriptor, count, flags);
     if (!(flags & volumetricPass)) lamps::SetSunCascadeDraw(-1);
-    if (timed) ((flags & volumetricPass) ? counters.volumetricTicks : counters.drawTicks)[i] += static_cast<std::uint64_t>(Ticks() - begin);
+    const auto elapsed = timed ? static_cast<std::uint64_t>(Ticks() - begin) : 0;
     if (flags & volumetricPass) {
         volumetricFrame.store(presentCount.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        if (timed) {
+            std::scoped_lock guard(lock);
+            counters.volumetricTicks[i] += elapsed;
+        }
         return;
     }
     std::scoped_lock guard(lock);
+    if (timed) counters.drawTicks[i] += elapsed;
     const auto bit = 1u << i;
     // Only a draw of this plan's cull stands for the plan's view; a draw without one drew an empty accumulator.
     const bool current = (culled & bit) && reinterpret_cast<std::uintptr_t>(light) == planLight &&
@@ -924,6 +1288,7 @@ void RenderBody(void* light, std::uint8_t* descriptor, std::uint32_t* count, std
     if (!current) {
         cadence.Forget(bit);
         snapshots[i].valid = false;
+        cascadeActors[i].clear();
         return;
     }
     Save(light, static_cast<std::uint32_t>(i));
@@ -931,7 +1296,8 @@ void RenderBody(void* light, std::uint8_t* descriptor, std::uint32_t* count, std
 }
 // Every shadow map's render, timed on the GPU for [Lab] GpuTimer.
 void RenderThunk(void* light, std::uint8_t* descriptor, std::uint32_t* count, std::uint32_t flags) {
-    gpu::MapBegin();
+    if (GetSettings().labGpuTimer && !frames::Installed()) frames::Install();  // the swap chain did not exist yet at load
+    gpu::MapBegin(!IsSun(light));
     RenderBody(light, descriptor, count, flags);
     gpu::MapEnd();
 }
@@ -943,22 +1309,52 @@ constexpr std::uint8_t renderPrologue[]{0x48, 0x8B, 0xC4, 0x55, 0x41, 0x54, 0x41
 // skipped render does itself.
 constexpr std::uint8_t renderReleaseArray[]{0x48, 0x8B, 0x99, 0x28, 0x05, 0x00, 0x00};
 constexpr std::uint8_t renderIncrement[]{0x41, 0xFF, 0x45, 0x00};
-// VR 1.4.15: the cull and the render, and the render's release (mov rdi, [r14+0x588], +0x7F) and increment (+0xC9).
+// VR 1.4.15: the cull, and the render's release (mov rdi, [r14+0x588], +0x7F) and increment (+0xC9).
 constexpr std::uint8_t vrCullPrologue[]{0x48, 0x8B, 0xC4, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
                                         0x48, 0x8D, 0x68, 0xA9, 0x48, 0x81, 0xEC, 0xB0, 0x00, 0x00, 0x00};
-constexpr std::uint8_t vrRenderPrologue[]{0x48, 0x8B, 0xC4, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D,
-                                          0xA8, 0xE8, 0xFE, 0xFF, 0xFF, 0x48, 0x81, 0xEC, 0xF0, 0x01, 0x00, 0x00};
 constexpr std::uint8_t vrRenderReleaseArray[]{0x49, 0x8B, 0xBE, 0x88, 0x05, 0x00, 0x00};
 // The cull's count increment near its end is checked by tools/verify_port.py.
 
 template <std::size_t Site>
 void DrainSite(void* a, std::uint64_t b, std::uint64_t c, std::uint64_t d, std::uint64_t e, std::uint64_t f) {
     if (draining) return;
+    if (lampPassActive.load(std::memory_order_relaxed)) {
+        if (lamps::FilterPass(static_cast<RE::BSRenderPass*>(a), static_cast<std::uint32_t>(b), (c & 0xFF) != 0)) return;
+        if (lampPassBackstop.load(std::memory_order_relaxed)) {
+            const bool prev = lamps::SetViaSite(true);
+            originalPassSite[Site](a, b, c, d, e, f);
+            lamps::SetViaSite(prev);
+            return;
+        }
+    }
     originalPassSite[Site](a, b, c, d, e, f);
 }
 // VR 1.4.15: the SetupAndDrawPass calls in the batch renderer's two pass loops, at the same offsets as SE (Ghidra Combined:
 // VR 0x134950E and 0x134A8D5, the only calls of SetupAndDrawPass 0x1349680 in 0x1349270 and 0x134A6F0).
 constexpr std::array<std::uint32_t, 2> vrPassSites{0x29E, 0x1E5};
+
+// Skyrim VR 1.4.15: the shadow map render is hooked at its six calls rather than at its entry, where Community Shaders
+// Expanded puts its own guard (a crash fix that checks the same prologue): call hooks chain with it in either order.
+// Ghidra Combined, SkyrimVR_1_4_15.exe: BSShadowDirectionalLight::Render 0x141356F8D, 0x141356FE6, 0x14135704B;
+// BSShadowFrustumLight::Render 0x14136FED6, 0x14136FF43; the parabolic light's render 0x1413713F3.
+constexpr std::array<std::uintptr_t, 6> vrRenderCalls{0x1356F8D, 0x1356FE6, 0x135704B, 0x136FED6, 0x136FF43, 0x13713F3};
+std::uintptr_t HookRenderCallsVR(std::uintptr_t render) {
+    const auto base = REL::Module::get().base();
+    for (const auto rva : vrRenderCalls) {
+        const auto site = base + rva;
+        std::int32_t relative = 0;
+        std::memcpy(&relative, reinterpret_cast<const void*>(site + 1), sizeof(relative));
+        if (*reinterpret_cast<const std::uint8_t*>(site) != 0xE8 || site + 5 + relative != render) {
+            logger::warn("Shadow map render: the call at {} is not the game's call of {}; not hooked", reinterpret_cast<const void*>(site),
+                         reinterpret_cast<const void*>(render));
+            return 0;
+        }
+    }
+    auto& trampoline = SKSE::GetTrampoline();
+    for (const auto rva : vrRenderCalls) trampoline.write_call<5>(base + rva, reinterpret_cast<std::uintptr_t>(&RenderThunk));
+    logger::info("Shadow map render: hooked its six calls (Skyrim VR)");
+    return render;
+}
 
 bool InstallDrain() {
     if (!vrPassSites[0] || !vrPassSites[1]) {
@@ -971,11 +1367,16 @@ bool InstallDrain() {
     for (const auto site : sites) {
         std::int32_t relative = 0;
         std::memcpy(&relative, reinterpret_cast<const void*>(site + 1), sizeof(relative));
-        if (*reinterpret_cast<const std::uint8_t*>(site) != 0xE8 || site + 5 + relative != pass) {
-            logger::warn("Skyrim VR drain for kept cascades off: the pass draw at {} is not the game's call", reinterpret_cast<const void*>(site));
+        if (*reinterpret_cast<const std::uint8_t*>(site) != 0xE8) {
+            logger::warn("Skyrim VR drain for kept cascades off: no call at the pass draw {}", reinterpret_cast<const void*>(site));
             return false;
         }
+        if (site + 5 + relative != pass)  // another mod's hook there (CSX hooks these calls too): ours goes in front of it
+            logger::info("Skyrim VR drain: the pass draw at {} already calls {} (another mod's hook); chained", reinterpret_cast<const void*>(site),
+                         patch::ModuleOf(site + 5 + relative));
     }
+    // A drained cascade's eye-buffer copy would overwrite its kept map: no drain without that copy hooked.
+    if (GetSettings().labVrCopyGuard && !HookCopyRegion()) return false;
     auto& trampoline = SKSE::GetTrampoline();
     originalPassSite[0] = reinterpret_cast<PassFn>(trampoline.write_call<5>(sites[0], reinterpret_cast<std::uintptr_t>(&DrainSite<0>)));
     originalPassSite[1] = reinterpret_cast<PassFn>(trampoline.write_call<5>(sites[1], reinterpret_cast<std::uintptr_t>(&DrainSite<1>)));
@@ -1004,13 +1405,12 @@ bool InstallFlatDrain() {
 
 template <std::size_t Site>
 std::uint64_t RegisterThunk(void* accumulator, RE::NiAVObject* object, std::uint64_t mode) {
-    if (maskCascade >= 0 && object && (masksReady >> maskCascade & 1)) {
+    if (maskCascade >= 0 && object) {
         const auto& bound = object->worldBound;
         const double center[3]{bound.center.x, bound.center.y, bound.center.z};
-        ++counters.maskTested[maskCascade];
-        ++maskWindowTested;
+        ++cullMaskTested;
         if (masks[maskCascade].Rejects(center, bound.radius)) {
-            ++counters.maskRejected[maskCascade];
+            ++cullMaskRejected;
             if (double nearest = 0.0; probeBudget[maskCascade] > 0 &&
                                       masks[maskCascade].Covers(center, bound.radius, probeCell[maskCascade][0], probeCell[maskCascade][1], nearest)) {
                 --probeBudget[maskCascade];
@@ -1024,8 +1424,7 @@ std::uint64_t RegisterThunk(void* accumulator, RE::NiAVObject* object, std::uint
             if (masksSafe && GetSettings().receiverMask == 2 && maskLive.load(std::memory_order_relaxed)) {
                 // Left out of the cascade's map, but still marked as a receiver of it, as RegisterObject does after building
                 // the passes this skips.
-                ++counters.maskApplied[maskCascade];
-                ++maskWindowLeft;
+                ++cullMaskApplied;
                 auto* acc = static_cast<std::uint8_t*>(accumulator);
                 const auto shadowMaps = At<std::uint32_t>(acc, 0x160);
                 auto* property = At<std::uint8_t*>(object, 0x128);
@@ -1041,6 +1440,7 @@ std::uint64_t RegisterThunk(void* accumulator, RE::NiAVObject* object, std::uint
     }
     const auto result = originalRegister[Site](accumulator, object, mode);
     if (capture && object) capture->emplace_back(object);
+    if (captureActors && object) TrackActor(object);
     return result;
 }
 // The cull's registration loop (74809 / 76558) calls RegisterObject (99923 / 106567) at SE +0x73/+0x159, AE 1.6.1170 and
@@ -1077,6 +1477,8 @@ bool Matches(std::uintptr_t address, std::span<const std::uint8_t> bytes, const 
 }
 }  // namespace
 
+std::string GpuWindow() { return GpuWindowText(); }
+
 void CaptureReceiverDepth() {
     if (!GetSettings().receiverMask || REL::Module::IsVR()) return;
     const auto frame = presentCount.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1084,7 +1486,7 @@ void CaptureReceiverDepth() {
         std::scoped_lock guard(poseLock);
         poses[frame % poses.size()] = {frame, eyeCamera->world.translate, ViewAxis(const_cast<RE::NiCamera*>(eyeCamera))};
     }
-    if (!liveEnabled.load(std::memory_order_relaxed)) {
+    if (!liveEnabled.load(std::memory_order_relaxed) || !maskLive.load(std::memory_order_relaxed)) {
         ++captureCounts[0];
         return;
     }
@@ -1094,10 +1496,14 @@ void CaptureReceiverDepth() {
         return true;
     }();
     (void)configured;
+    // Compile the capture compute shaders as soon as the renderer context exists (at the main menu), before any early out.
+    auto* renderer = RE::BSGraphics::Renderer::GetSingleton();
+    if (renderer) receivers::Warm(renderer->GetRuntimeData().context);
     // Nothing is captured where the masks cannot use it: no sun plan in the last frames (interiors), the masks paused for a
     // while yet, or the camera moving (more than 3 units or 0.2 degrees since the last frame; the masks wait for it to
     // stand still).
-    if (viewsFrame.load(std::memory_order_relaxed) + 2 < frame) {
+    const auto vf = viewsFrame.load(std::memory_order_relaxed);
+    if (!vf || vf + 2 < frame) {
         ++captureCounts[1];
         return;
     }
@@ -1118,10 +1524,8 @@ void CaptureReceiverDepth() {
             }
         }
     }
-    auto* renderer = RE::BSGraphics::Renderer::GetSingleton();
     auto* state = RE::BSGraphics::State::GetSingleton();
     auto* camera = RE::Main::WorldRootCamera();
-    if (renderer) receivers::Warm(renderer->GetRuntimeData().context);
     if (!renderer || !state || !camera) {
         ++captureCounts[4];
         return;
@@ -1148,7 +1552,7 @@ void CaptureReceiverDepth() {
             // Diagnostics, once: where the camera's pointer lies in the cache instead (another entry size).
             std::string seen;
             const auto* words = reinterpret_cast<RE::NiCamera* const*>(base);
-            for (std::size_t w = 0; w < static_cast<std::size_t>(cache.size()) * 0x300 / 8 && seen.size() < 200; ++w)
+            for (std::size_t w = 0; w < static_cast<std::size_t>(cache.size()) * 0x290 / 8 && seen.size() < 200; ++w)
                 if (words[w] == camera) seen += std::format(" +0x{:X}", w * 8);
             logger::info("Receiver capture: the camera is not at a 0x290 step of the camera cache ({} entries); found at{}", cache.size(),
                          seen.empty() ? " none" : seen);
@@ -1170,10 +1574,10 @@ void CaptureReceiverDepth() {
         scaleY = currentViews.scaleY;
     }
     ++captureCounts[7];
-    REX::W32::D3D11_TEXTURE2D_DESC desc{};
+    D3D11_TEXTURE2D_DESC desc{};
     depth.texture->GetDesc(&desc);
-    const auto drawnWidth = std::max<std::uint32_t>(1, static_cast<std::uint32_t>(std::lround(desc.width * static_cast<double>(scaleX)))),
-               drawnHeight = std::max<std::uint32_t>(1, static_cast<std::uint32_t>(std::lround(desc.height * static_cast<double>(scaleY))));
+    const auto drawnWidth = std::max<std::uint32_t>(1, static_cast<std::uint32_t>(std::lround(desc.Width * static_cast<double>(scaleX)))),
+               drawnHeight = std::max<std::uint32_t>(1, static_cast<std::uint32_t>(std::lround(desc.Height * static_cast<double>(scaleY))));
     float viewProj[16];
     std::memcpy(viewProj, entry + 0x10 + 0x130, sizeof(viewProj));
     const auto* adjust = reinterpret_cast<const float*>(entry + 0x260);
@@ -1205,7 +1609,11 @@ void CaptureReceiverDepth() {
     for (std::uint32_t k = 0; k < 8; ++k)
         if (targets[k]) used = k + 1;
     if (bound) context->OMSetRenderTargets(used, targets, nullptr);
-    receivers::Capture(context, depth.depthSRV, drawnWidth, drawnHeight, viewProj, frame, origin, false, cells.count ? &cells : nullptr);
+    const bool reversed = ReversedDepth(viewProj);
+    static std::atomic_bool loggedDirection[2]{};
+    if (!loggedDirection[reversed].exchange(true, std::memory_order_relaxed))
+        logger::info("Receiver capture: the depth is {}", reversed ? "reversed (near 1, far 0)" : "standard (near 0, far 1)");
+    receivers::Capture(context, reinterpret_cast<REX::W32::ID3D11ShaderResourceView*>(depth.depthSRV), drawnWidth, drawnHeight, viewProj, frame, origin, reversed, cells.count ? &cells : nullptr);
     if (bound) context->OMSetRenderTargets(used, targets, bound);
     for (auto* target : targets)
         if (target) target->Release();
@@ -1243,9 +1651,9 @@ bool Install() {
     }
     if (!cullStub) return false;
     originalCull = reinterpret_cast<CullFn>(cullStub);
-    const auto renderStub = patch::HookEntry("Shadow map render", render,
-                                             isVR ? std::span<const std::uint8_t>(vrRenderPrologue) : std::span<const std::uint8_t>(renderPrologue), 6,
-                                             reinterpret_cast<const void*>(&RenderThunk));
+    const auto renderStub = isVR ? HookRenderCallsVR(render)
+                                 : patch::HookEntry("Shadow map render", render, std::span<const std::uint8_t>(renderPrologue), 6,
+                                                    reinterpret_cast<const void*>(&RenderThunk));
     if (!renderStub) {
         // The cull hook only ever skips a cull after a plan, and plans keep nothing without the render hook's snapshots.
         logger::warn("Staggered cascades off: the cull hook stays in place and passes every cull on");
@@ -1269,7 +1677,9 @@ bool Install() {
         }
     }
     timing.store(GetSettings().diagnostics);
+    cascadesLive.store(GetSettings().cascadeCadence);
     gpu::Enable(GetSettings().labGpuTimer);
+    if (GetSettings().labGpuTimer && !frames::Install()) logger::info("GPU timer: no frame clock (the renderer has no swap chain yet)");
     if (const auto* setting = RE::INISettingCollection::GetSingleton() ? RE::INISettingCollection::GetSingleton()->GetSetting("iNumSplits:Display") : nullptr)
         logger::info("Staggered cascades installed (iNumSplits {})", setting->GetInteger());
     else
@@ -1281,12 +1691,25 @@ void InstallLate() {
     if (drainDeferred) {
         drainDeferred = false;
         flatDrain = InstallFlatDrain();
-        if (flatDrain && !GetSettings().labNoMarks) markHooks = InstallMarks(true);
+        if (flatDrain && !GetSettings().labNoMarks && !markHooks) markHooks = InstallMarks(true);
     }
     if (!marksDeferred) return;
     marksDeferred = false;
-    markHooks = InstallMarks(true);
+    if (!markHooks) markHooks = InstallMarks(true);
 }
+
+namespace {
+RE::Setting* FindGameSetting(const char* name) {
+    RE::Setting* setting = nullptr;
+    if (auto* ini = RE::INISettingCollection::GetSingleton()) setting = ini->GetSetting(name);
+    if (!setting)
+        if (auto* prefs = RE::INIPrefSettingCollection::GetSingleton()) setting = prefs->GetSetting(name);
+    return setting;
+}
+RE::Setting* FindAccumulateFirst() { return FindGameSetting("bAccumulateShadowMapsFirst:VR"); }
+std::atomic<RE::Setting*> accumulateFirst{nullptr};
+std::atomic<int> accumulateFirstPending{-1};
+}  // namespace
 
 void CheckGameSettings() {
     if (!REL::Module::IsVR() || !originalRender) return;  // not installed
@@ -1298,18 +1721,69 @@ void CheckGameSettings() {
     // map draw looping over its passes for good; with it off, or with the hooks keeping nothing, the game ran normally.
     // Its accumulation jobs then finish later in the frame (FUN 0x1322130); the exact interplay is not yet known.
     std::scoped_lock guard(lock);
-    vrAccumulateFirst = !setting || setting->GetBool();
-    if (vrAccumulateFirst && vrDrain)
-        logger::info("Skyrim VR: bAccumulateShadowMapsFirst:VR is on; kept cascades are drained (culled and rendered as the game's own, "
-                     "nothing drawn, the kept shadow map and matrix stay)");
+    const int requested = accumulateFirstPending.load();  // [VR] AccumulateFirstOff, applied at the next Present
+    vrAccumulateFirst = requested >= 0 ? requested != 0 : !setting || setting->GetBool();
+    if (vrAccumulateFirst && GetSettings().labVrSkip)
+        logger::info("Skyrim VR: bAccumulateShadowMapsFirst:VR is on; kept middle and far cascades skip their cull (their object lists "
+                     "emptied, their receivers marked from the last list); the nearest still draws through the drain");
     else if (vrAccumulateFirst)
+        // With early accumulation Skyrim VR staggers its cascades itself: RenderMap draws the static casters into a back buffer
+        // over iShadowUpdateFrameDelay:VR frames, swaps it in, copies it into the map each frame and only then updates the
+        // matrix (0x14134C370). Keeping a cascade drops frames from that schedule (missing and jumping shadows, live headset).
         logger::info("Staggered cascades keep nothing on Skyrim VR while bAccumulateShadowMapsFirst:VR is on (the game's default): "
-                     "with it, a kept cascade hung the shadow draw in testing; set it to 0 in SkyrimVR.ini [VR] to use them");
+                     "the game then spreads its cascades over iShadowUpdateFrameDelay:VR frames itself");
     else
-        logger::info("Skyrim VR: bAccumulateShadowMapsFirst:VR is off; staggered cascades active");
+        logger::warn("Skyrim VR: bAccumulateShadowMapsFirst:VR is off (SkyrimVR.ini [VR]); with it off the game's sun shadows of things "
+                     "outside the view flicker. Set it to 1 (the game's default) for steady shadows; staggered cascades active");
+}
+
+// The game reads bAccumulateShadowMapsFirst:VR in every frame's shadow steps and starts its shadow job lists in one step
+// and finishes them in another by it (Ghidra, SkyrimVR_1_4_15: 0x141321D80, 0x141322130, 0x1413226E0, RenderDepth
+// 0x141323250, the sun's accumulate 0x141356CB0), so a flip waits for Present, between frames.
+bool RequestAccumulateFirst(bool& on) {
+    if (!REL::Module::IsVR()) return false;
+    auto* setting = accumulateFirst.load();
+    if (!setting) accumulateFirst.store(setting = FindAccumulateFirst());
+    if (!setting) return false;
+    const int requested = accumulateFirstPending.load();
+    on = !(requested >= 0 ? requested != 0 : setting->GetBool());
+    accumulateFirstPending.store(on ? 1 : 0);
+    return true;
+}
+// [VR] AccumulateFirstOff, off and not shipped: with bAccumulateShadowMapsFirst:VR off Skyrim VR loses the sun shadows of things
+// outside the view, which flicker as the head turns (lab block 147, Whiterun at 17:00, 2026-12-02: the street under the gate's
+// shadow switched between lit and shadowed many times a second, also with Faster Shadows' sun hooks not installed). Its 2.8%
+// (5.0% with the staggered cascades) came from not drawing those casters. Kept for the lab switch only.
+void SwitchOffAccumulateFirst() {
+    if (!REL::Module::IsVR()) return;
+    auto* setting = accumulateFirst.load();
+    if (!setting) accumulateFirst.store(setting = FindAccumulateFirst());
+    if (!setting || !setting->GetBool()) return;
+    if (!frames::Install()) {
+        logger::info("Skyrim VR: bAccumulateShadowMapsFirst:VR left on (no frame clock to switch it between frames)");
+        return;
+    }
+    accumulateFirstPending.store(0);
+    logger::info("Skyrim VR: bAccumulateShadowMapsFirst:VR switched off from the next frame ([VR] AccumulateFirstOff=1); the game's sun "
+                 "shadows of things outside the view will flicker");
+}
+void ApplyAccumulateFirst() {
+    if (accumulateFirstPending.load(std::memory_order_relaxed) < 0) return;
+    const int requested = accumulateFirstPending.exchange(-1);
+    auto* setting = accumulateFirst.load();
+    if (requested < 0 || !setting) return;
+    setting->SetBool(requested != 0);
+    std::scoped_lock guard(lock);
+    vrAccumulateFirst = requested != 0;
+    ResetLocked();
 }
 
 bool Draining() noexcept { return draining; }
+bool PassSitesHooked() noexcept { return flatDrain || vrDrain; }
+void SetLampPassActive(bool active, bool hasEntryBackstop) noexcept {
+    lampPassBackstop.store(hasEntryBackstop, std::memory_order_relaxed);
+    lampPassActive.store(active, std::memory_order_release);
+}
 
 void ToggleMask() {
     const bool now = !maskLive.load();
@@ -1318,6 +1792,11 @@ void ToggleMask() {
     maskPause = maskWindowFrames = 0;
     maskWindowTested = maskWindowLeft = 0;
     capturePaused.store(false);
+    if (!now) {
+        masksReady = 0;
+        masksSafe = false;
+        lastMaskFrame = 0;
+    }
     const double seconds = windowStart.time_since_epoch().count()
                                ? std::chrono::duration<double>(std::chrono::steady_clock::now() - windowStart).count()
                                : 0.0;
@@ -1416,8 +1895,38 @@ void Toggle() {
     const auto now = std::chrono::steady_clock::now();
     if (lastPlan.time_since_epoch().count() == 0 || now - lastPlan > 250ms) ApplyToggle(now);
 }
+void SetLiveEnabled(bool on) {
+    std::scoped_lock guard(lock);
+    toggleRequested.store(false);
+    if (liveEnabled.exchange(on) == on) return;
+    receiversValid = 0;
+    if (!on) {
+        masksReady = 0;
+        masksSafe = false;
+        lastMaskFrame = 0;
+    }
+    windowFrames = 0;
+    windowStart = std::chrono::steady_clock::now();
+    logger::info("Settings page: Faster Shadows {}", on ? "on" : "off");
+}
 bool LiveEnabled() noexcept { return liveEnabled.load(std::memory_order_relaxed); }
 bool Installed() noexcept { return originalRender != nullptr; }
+bool CascadesLive() noexcept { return cascadesLive.load(); }
+void SetCascadesLive(bool on) noexcept { cascadesLive.store(on); }
+bool MaskAvailable() noexcept { return maskAvailable.load(); }
+bool MaskLive() noexcept { return maskLive.load(); }
+void SetMaskLive(bool on) {
+    if (maskLive.exchange(on) == on) return;
+    std::scoped_lock guard(lock);
+    maskPause = maskWindowFrames = 0;
+    maskWindowTested = maskWindowLeft = 0;
+    capturePaused.store(false);
+    if (!on) {
+        masksReady = 0;
+        masksSafe = false;
+        lastMaskFrame = 0;
+    }
+}
 
 void Reset(const char* why) {
     std::scoped_lock guard(lock);

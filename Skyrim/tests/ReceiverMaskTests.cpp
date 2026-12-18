@@ -265,6 +265,17 @@ int main() {
         CHECK(!absolute.Rejects(above, 50));
         CHECK(absolute.Rejects(below, 50));
     }
+    {  // mixed sky + foreground tiles: hasSky preserves volumetric air behind foreground geometry
+        auto mixed = Ground();
+        mixed.hasSky.assign(mixed.minDepth.size(), 1);  // foreground ground depth, plus sky pixels in each tile
+        const double deep[3] = {0, 0, -2500};
+        Mask withoutSkyFlag, withSkyFlag;
+        withoutSkyFlag.Build(Ground(), Overhead(), 0, 1e7);
+        withSkyFlag.Build(mixed, Overhead(), 0, 1e7);
+        CHECK(withoutSkyFlag.Ready() && withSkyFlag.Ready());
+        CHECK(withoutSkyFlag.Rejects(deep, 10));   // ground blocks air without sky pixels
+        CHECK(!withSkyFlag.Rejects(deep, 10));     // sky pixels let volumetric air reach deep
+    }
     {  // a light view with no direction, or not orthographic, keeps everything and misses nothing
         auto v = Overhead();
         v.direction = {0, 0, 0};

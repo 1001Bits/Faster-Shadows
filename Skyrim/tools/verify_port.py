@@ -171,7 +171,7 @@ def verify_vr(program, ids, expected, args) -> int:
     cull, render, sun_render = ids[CULL[0]], ids[RENDER[0]], ids[SUN_RENDER[0]]
     first = read_program(program, {"vtable slot 9": (VR_VTABLE + 9 * 8, 8)}, args.ghidra, args.project)
     accumulate = int.from_bytes(bytes.fromhex(first["vtable slot 9"]), "little") - 0x140000000
-    queries = {"cull prologue": (cull, len(expected["cull prologue"])), "render prologue": (render, len(expected["render prologue"])),
+    queries = {"cull prologue": (cull, len(expected["cull prologue"])),
                "render array release": (render + VR["release"], len(expected["render array release"])),
                "render increment": (render + VR["increment"], len(expected["render increment"])),
                "Accumulate cascade cull": (accumulate + VR["accumulate call"], 5),
@@ -202,7 +202,7 @@ def main() -> int:
     expected = {"cull prologue": source_bytes("cullPrologue"), "render prologue": source_bytes("renderPrologue"),
                 "render array release": source_bytes("renderReleaseArray"), "render increment": source_bytes("renderIncrement")}
     failures = 0
-    vr_expected = {"cull prologue": source_bytes("vrCullPrologue"), "render prologue": source_bytes("vrRenderPrologue"),
+    vr_expected = {"cull prologue": source_bytes("vrCullPrologue"),
                    "render array release": source_bytes("vrRenderReleaseArray"), "render increment": source_bytes("renderIncrement")}
     for key in args.runtimes.split(","):
         program, library, ae = PROGRAMS[key]

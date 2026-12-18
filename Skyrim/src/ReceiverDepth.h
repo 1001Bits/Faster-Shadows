@@ -70,8 +70,12 @@ struct Grid {
     Matrix viewProj{}, inverse{};                 // the main camera's of that frame
     std::array<double, 3> origin{};               // world position the matrices' space is relative to
     // Per tile, row by row: the nearest and deepest device depth of its pixels. Sky pixels (at the far plane) are left out;
-    // a tile of only sky holds the far depth in both.
+    // a tile of only sky holds the far depth in both. hasSky[i] is 1 when the tile held any sky pixel (for air tracing).
     std::vector<float> minDepth, maxDepth;
+    std::vector<std::uint8_t> hasSky;
+    // Computed once at readback: whether the bottom row of tiles held non-sky geometry, and how far non-sky reached.
+    bool bottomSpans{};
+    std::uint32_t reachColumns{}, reachRows{};
     // From the cell pass, per cascade of the CellViews given to Capture, per cell (row by row): 1 + the deepest receiver's
     // light depth past the map's near end; 0 where no pixel landed. cellCount 0: no cell pass.
     std::uint32_t cellCount{};
@@ -87,8 +91,11 @@ struct Grid {
 void Capture(REX::W32::ID3D11DeviceContext* context, REX::W32::ID3D11ShaderResourceView* depth, std::uint32_t width,
              std::uint32_t height, const float viewProj[16], std::uint64_t frame, const double origin[3] = nullptr,
              bool reversed = false, const CellViews* cells = nullptr);
-// The newest finished readback; false while there is none. Any thread.
-bool Latest(Grid& out);
+// Frame number of the newest finished readback (0 while there is none). Any thread.
+std::uint64_t LatestFrame() noexcept;
+// The newest finished readback; false while there is none. When includeTileDepths is false, omits minDepth/maxDepth/hasSky
+// (avoiding per-frame vector copies when GPU cells + air are used). Any thread.
+bool Latest(Grid& out, bool includeTileDepths = true);
 // Compiles and creates the shader ahead of the first Capture (at the main menu), so the game never waits for it.
 void Warm(REX::W32::ID3D11DeviceContext* context);
 // Diagnostics: GPU time of the capture's passes, measured with timestamp queries while on (read a few frames late).

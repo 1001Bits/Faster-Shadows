@@ -108,9 +108,19 @@ int main() {
         const float b = 0.2f * 0.0174533f;
         w.sun[1] = {d.x * std::cos(b) - d.y * std::sin(b), d.x * std::sin(b) + d.y * std::cos(b), d.z};
         CHECK(c.Plan(s, w) == 0);
+        // Small non-zero angle (0.01 deg): double-precision cosine must not round to 1.0 and fall back to Exact().
+        CascadeCadence fine;
+        CadenceSettings fs{};
+        fs.minSunCosine = std::cos(0.01 * 0.017453292519943295);
+        fine.Plan(fs, v);
+        fine.Rendered(3, v);
+        auto fw = v;
+        const float small = 0.005f * 0.0174532925f;
+        fw.sun[1] = {d.x * std::cos(small) - d.y * std::sin(small), d.x * std::sin(small) + d.y * std::cos(small), d.z};
+        CHECK(fine.Plan(fs, fw) == 2);
         CascadeCadence exact;
         CadenceSettings e{};
-        e.minSunCosine = 1.0f;
+        e.minSunCosine = 1.0;
         exact.Plan(e, v);
         exact.Rendered(3, v);
         auto x = v;
@@ -176,11 +186,17 @@ int main() {
             c.Rendered(3u & ~kept, v);
         }
     }
-    {  // empty cascades
+    {  // empty cascades (including 4 splits, both with known and unknown 4th split end)
         std::array<float, maxCascades> ends{1000, 3000, 3000, 0};
         CHECK(EmptyCascades(ends, 3) == 4);
+        CHECK(EmptyCascades(ends, 4) == 4);  // unknown 4th end must not discard empty cascade 2
+        ends = {1000, 3000, 3000, 3000};
+        CHECK(EmptyCascades(ends, 4) == (4 | 8));
+        ends = {1000, 3000, 5000, 5000};
+        CHECK(EmptyCascades(ends, 4) == 8);
         ends = {1000, 3000, 8000, 0};
         CHECK(EmptyCascades(ends, 3) == 0);
+        CHECK(EmptyCascades(ends, 4) == 0);
         ends = {0, 0, 0, 0};
         CHECK(EmptyCascades(ends, 3) == 0);
     }
@@ -271,6 +287,28 @@ int main() {
         w.frameMs = 16.7f;
         const auto every = Run(slow, s, w, 41);
         CHECK(every[1] == 41);
+    }
+    {  // receding-actor detection and refusal: moving away from the sun redraws only that cascade; toward/sideways/still keeps
+        const Vec3 sun{1.0f, 0.0f, -1.0f};  // shining toward +x, -z
+        CHECK(ActorReceded({0, 0, 0}, {3, 0, 0}, sun, 1.0f));    // walked away from the sun (+2.12 along sun)
+        CHECK(!ActorReceded({0, 0, 0}, {0.5f, 0, 0}, sun, 1.0f));  // below bias threshold
+        CHECK(!ActorReceded({0, 0, 0}, {-5, 0, 0}, sun, 1.0f));  // walked toward the sun
+        CHECK(!ActorReceded({0, 0, 0}, {0, 10, 0}, sun, 1.0f));  // walked perpendicular to the sun
+        CHECK(!ActorReceded({0, 0, 0}, {0, 0, 0}, sun, 1.0f));   // standing still
+
+        CascadeCadence c;
+        CadenceSettings s = SmoothPacing(CadenceSettings{});  // maxWaiting = 1
+        s.midMaxAgeMs = s.farMaxAgeMs = 0;
+        auto v = View(3);
+        c.Plan(s, v);
+        c.Rendered(7, v);
+        auto w = v;
+        w.actorRecededMask = 1u << 1;  // cascade 1 has a receding NPC: cascade 1 must draw, cascade 2 can still wait
+        const auto kept = c.Plan(s, w);
+        CHECK(!(kept & (1u << 1)));
+        CHECK((kept & (1u << 2)) != 0);
+        const auto refused = c.TakeRefusals();
+        CHECK(refused[static_cast<std::size_t>(CadenceRefusal::Actor)] == 1);
     }
     if (failures) std::printf("%d failure(s)\n", failures);
     else std::printf("all passed\n");

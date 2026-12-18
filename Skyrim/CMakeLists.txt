@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 set(NAME "FasterShadows")
-set(VERSION 1.0.0)
+set(VERSION 1.1.5)
 
 if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_CURRENT_BINARY_DIR)
   message(FATAL_ERROR "In-source builds are not allowed.")
@@ -32,12 +32,12 @@ add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
 
 option(FSS_BUILD_TESTS "Build the scheduler tests (pure logic, no game)" ON)
 
-# CommonLibSSE-NG v13.0.0 (SE 1.5.97, AE incl. 1.7.x, VR), GPL-3.0-or-later with the modding and linking exceptions.
-# Pinned by commit as well as by tag, so a moved tag cannot change builds.
+# CommonLibSSE-NG (MIT fork of pre-relicense v4.39.3 + Skyrim 1.7.x / Address Library v5 support).
+# Pinned by commit as well as by branch, so a moved branch cannot change builds.
 include(FetchContent)
 set(FETCHCONTENT_UPDATES_DISCONNECTED ON)
-set(COMMONLIBSSE_NG_VERSION "13.0.0")
-set(COMMONLIBSSE_NG_COMMIT "bf27825961c932c940304317156c412cda8300a7")
+set(COMMONLIBSSE_NG_BRANCH "mit")
+set(COMMONLIBSSE_NG_COMMIT "20fb65a432277ed762fe8e95e3cf166b3a996846")
 set(COMMONLIBSSE_OPENVR_COMMIT "60eb187801956ad277f1cae6680e3a410ee0873b")
 set(COMMONLIBSSE_OPENVR_HEADER_SHA256 "0ffc25d09ddb50c78a56f15cc48fc724c55d1f4d06fd2ca009c9f985158e7f8c")
 set(COMMONLIBSSE_OPENVR_LIBRARY_SHA256 "b92394fb290d9a99cae64af5ef5a71bf723dea4640f513acb9e43eeaa86cbcf5")
@@ -49,7 +49,7 @@ set(SKSE_SUPPORT_XBYAK OFF CACHE BOOL "" FORCE)
 set(REX_OPTION_INI OFF CACHE BOOL "" FORCE)
 set(REX_OPTION_JSON OFF CACHE BOOL "" FORCE)
 set(REX_OPTION_TOML OFF CACHE BOOL "" FORCE)
-set(SKSE_SUPPORT_PATCH_SAFETY ON CACHE BOOL "" FORCE)
+set(COMMONLIB_ENABLE_IPO OFF CACHE BOOL "" FORCE)
 set(COMMONLIB_PREBUILT OFF CACHE BOOL "" FORCE)
 set(COMMONLIB_PREBUILT_MULTICONFIG OFF CACHE BOOL "" FORCE)
 unset(COMMONLIB_PREBUILT_DIR CACHE)
@@ -57,19 +57,11 @@ unset(COMMONLIB_PREBUILT_DIR CACHE)
 find_package(Git REQUIRED)
 FetchContent_Declare(
   CommonLibSSE
-  GIT_REPOSITORY https://github.com/alandtse/CommonLibSSE-NG.git
-  GIT_TAG "v${COMMONLIBSSE_NG_VERSION}"
+  GIT_REPOSITORY https://github.com/1001Bits/CommonLibSSE-NG.git
+  GIT_TAG "${COMMONLIBSSE_NG_BRANCH}"
   GIT_SHALLOW TRUE
   GIT_SUBMODULES ""
   SOURCE_SUBDIR _validate_pin_before_add_subdirectory
-)
-# MinHook's hde64 (v1.3.4, commit c3fcafdc) for CommonLib's patch-site check, pinned by archive hash.
-FetchContent_Declare(
-  hde64
-  URL "https://codeload.github.com/TsudaKageyu/minhook/zip/c3fcafdc10146beb5919319d0683e44e3c30d537"
-  URL_HASH SHA256=cdcb160f734d81bd4d235dfea79e3f5a661c8ef0ab74fa814272aa5449069034
-  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-  SOURCE_SUBDIR src/hde
 )
 FetchContent_MakeAvailable(CommonLibSSE)
 
@@ -81,7 +73,7 @@ execute_process(
   ERROR_QUIET
 )
 if(NOT COMMONLIBSSE_PIN_RESULT EQUAL 0 OR NOT COMMONLIBSSE_RESOLVED_COMMIT STREQUAL COMMONLIBSSE_NG_COMMIT)
-  message(FATAL_ERROR "CommonLibSSE-NG v${COMMONLIBSSE_NG_VERSION} did not resolve to ${COMMONLIBSSE_NG_COMMIT} (got ${COMMONLIBSSE_RESOLVED_COMMIT})")
+  message(FATAL_ERROR "CommonLibSSE-NG (${COMMONLIBSSE_NG_BRANCH}) did not resolve to ${COMMONLIBSSE_NG_COMMIT} (got ${COMMONLIBSSE_RESOLVED_COMMIT})")
 endif()
 
 set(COMMONLIBSSE_OPENVR_ROOT "${commonlibsse_SOURCE_DIR}/extern/openvr")
@@ -135,4 +127,7 @@ if(FSS_BUILD_TESTS)
   add_executable(ReceiverMaskTests tests/ReceiverMaskTests.cpp)
   target_include_directories(ReceiverMaskTests PRIVATE src)
   target_compile_features(ReceiverMaskTests PRIVATE cxx_std_23)
+  add_executable(CsLocalShadowsTests tests/CsLocalShadowsTests.cpp)
+  target_include_directories(CsLocalShadowsTests PRIVATE src)
+  target_compile_features(CsLocalShadowsTests PRIVATE cxx_std_23)
 endif()

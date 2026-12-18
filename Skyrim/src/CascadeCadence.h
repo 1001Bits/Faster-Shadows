@@ -41,9 +41,9 @@ struct CadenceSettings {
     // rule as nearMaxAgeMs (0: every frame).
     float innerMaxAgeMs{0};
     std::uint32_t maxAgeFrames{32};
-    float maxMove{64.0f};             // game units the view may move since the cascade last drew
-    float minTurnCosine{0.99939f};    // cos(2 degrees) of the view rotation since then
-    float minSunCosine{0.99999962f};  // cos(0.05 degrees) of the cascade's shadow direction since then; 1: exact
+    float maxMove{64.0f};                 // game units the view may move since the cascade last drew
+    float minTurnCosine{0.99939f};        // cos(2 degrees) of the view rotation since then
+    double minSunCosine{0.9999996192282495};  // cos(0.05 degrees) of the cascade's shadow direction since then; 1: exact
 };
 // Smooth frame pacing: the far cascade keeps the middle cascade's interval and only one cascade waits per frame.
 inline CadenceSettings SmoothPacing(CadenceSettings s) noexcept {
@@ -75,6 +75,7 @@ struct CascadeView {
     std::array<float, maxCascades> splitEnds{};  // view depth at which each cascade ends; 0 when unknown
     float shadowDistance{};                      // the sun's shadow distance, where the last cascade ends; 0 when unknown
     float frameMs{};                             // smoothed frame time for the age limits; 0 unknown
+    std::uint32_t actorRecededMask{};            // cascades with a tracked skinned actor that moved deeper along the sun
 };
 
 inline std::uint32_t AgedInterval(std::uint32_t frames, float maxAgeMs, float frameMs, std::uint32_t cap) noexcept {
@@ -106,14 +107,14 @@ inline std::uint32_t EmptyCascades(const std::array<float, maxCascades>& splitEn
     if (!(splitEnds[0] > 0.0f) || !std::isfinite(splitEnds[0])) return 0;
     float reached = splitEnds[0];
     for (std::uint32_t i = 1; i < count && i < splitEnds.size(); ++i) {
-        if (!std::isfinite(splitEnds[i]) || !(splitEnds[i] > 0.0f)) return 0;
+        if (!std::isfinite(splitEnds[i]) || !(splitEnds[i] > 0.0f)) break;
         if (!(splitEnds[i] > reached)) empty |= 1u << i;
         reached = std::max(reached, splitEnds[i]);
     }
     return empty;
 }
-inline bool SunWithin(float minSunCosine, Vec3 kept, Vec3 now) noexcept {
-    if (minSunCosine >= 1.0f) return Exact(kept, now);
+inline bool SunWithin(double minSunCosine, Vec3 kept, Vec3 now) noexcept {
+    if (minSunCosine >= 1.0) return Exact(kept, now);
     const double dot = static_cast<double>(kept.x) * now.x + static_cast<double>(kept.y) * now.y + static_cast<double>(kept.z) * now.z;
     const double lengths = std::sqrt((static_cast<double>(kept.x) * kept.x + static_cast<double>(kept.y) * kept.y +
                                       static_cast<double>(kept.z) * kept.z) *
@@ -121,10 +122,20 @@ inline bool SunWithin(float minSunCosine, Vec3 kept, Vec3 now) noexcept {
                                       static_cast<double>(now.z) * now.z));
     return lengths > 0 && dot >= minSunCosine * lengths;
 }
+// True when an actor moved deeper along the sun direction (away from the sun) since a cascade drew, where its stale depth
+// in a kept map would self-shadow its sunlit back.
+inline bool ActorReceded(Vec3 drawn, Vec3 now, Vec3 sun, float minAdvance) noexcept {
+    if (!(minAdvance >= 0.0f) || !Finite(drawn) || !Finite(now) || !Finite(sun)) return false;
+    const double len2 = static_cast<double>(sun.x) * sun.x + static_cast<double>(sun.y) * sun.y + static_cast<double>(sun.z) * sun.z;
+    if (!(len2 > 0.0)) return false;
+    const double dx = static_cast<double>(now.x) - drawn.x, dy = static_cast<double>(now.y) - drawn.y,
+                 dz = static_cast<double>(now.z) - drawn.z;
+    return dx * sun.x + dy * sun.y + dz * sun.z > static_cast<double>(minAdvance) * std::sqrt(len2);
+}
 
 // Why a cascade that could have waited drew after all (the Diagnostics log counts them).
-enum class CadenceRefusal : std::uint8_t { Owner, Slot, Cell, Sun, View, Move, Turn, Count };
-inline constexpr const char* refusalNames[] = {"owner", "slot", "cell", "sun", "view", "move", "turn"};
+enum class CadenceRefusal : std::uint8_t { Owner, Slot, Cell, Sun, View, Move, Turn, Actor, Count };
+inline constexpr const char* refusalNames[] = {"owner", "slot", "cell", "sun", "view", "move", "turn", "actor"};
 
 class CascadeCadence {
     struct History {
@@ -182,6 +193,7 @@ class CascadeCadence {
         const double moveSquared = static_cast<double>(s.maxMove) * s.maxMove;
         if (!(DistanceSquared(h.eye, view.eye) <= moveSquared)) return CadenceRefusal::Move;
         if (!(TurnCosine(h.rotation, view.rotation) >= s.minTurnCosine)) return CadenceRefusal::Turn;
+        if (view.actorRecededMask >> i & 1) return CadenceRefusal::Actor;
         return CadenceRefusal::Count;
     }
 

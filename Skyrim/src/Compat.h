@@ -10,11 +10,15 @@ void Detect();
 std::uint32_t ForeignCascades();
 // SPS's shadow cache for static lights (Anniversary Edition, on by default): it owns the lamps, so lamp reuse stays off.
 bool SpsLampCache();
+// Bottled Shaders' experimental local light shadows (LightLimitFix EnableLocalShadows) are on.
+bool BottledLampCache();
 // Lamplighter renders up to eight shadowed lamps and caches their maps itself, through the same lamp render: lamp reuse
 // stays off beside it (idea from a review of Lamplighter; no code of it is used).
 bool Lamplighter();
 // Bottled Shaders (a Community Shaders fork) with its HiZ occlusion, which hooks the cull's first object registration.
 bool BottledShaders();
+// Community Shaders Expanded (CommunityShaders.dll with CSX.BuildManifest.json).
+bool Csx();
 // Open Shaders (a Community Shaders fork) on Anniversary Edition: its persistent-pass draw hook installs only while the
 // batch renderer's pass-draw calls still reach the game (kPostPostLoad), so ours go in after it and chain onto its hooks.
 bool OpenShadersAE();

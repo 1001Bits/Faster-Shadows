@@ -12,4 +12,6 @@ void Tag(std::uint32_t tag) noexcept;
 // The share of each frame the game spent inside Present, about two seconds' average (high while the graphics card or a
 // frame cap sets the pace, near zero while the processor does); negative while unknown.
 double WaitShare() noexcept;
+// The game's presents so far (0 until the clock is installed): a frame number.
+std::uint64_t Count() noexcept;
 }  // namespace fss::frames

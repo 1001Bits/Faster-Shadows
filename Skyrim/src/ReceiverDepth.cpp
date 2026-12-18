@@ -1,19 +1,20 @@
 // Copyright (c) 2026 Asciimov. SPDX-License-Identifier: MIT
-#include <chrono>
 #include "PCH.h"
 #include "ReceiverDepth.h"
 
 #include <Windows.h>
+#include <chrono>
 
 namespace fss::receivers {
 namespace {
 namespace W = REX::W32;
 
-// One group per tile: its threads stride over the tile's pixels and meet in two shared words. Depths in [0, 1] order like
+// One group per tile: its threads stride over the tile's pixels and meet in shared words. Depths in [0, 1] order like
 // their bit patterns, so integer atomics give the min and max; the sign bit is cleared so a -0 cannot pass for the deepest.
+// Channel z records whether any pixel in the tile was sky (so mixed sky+foreground tiles still trace volumetric air to far).
 constexpr char shaderSource[] = R"(
 Texture2D<float> depthMap : register(t0);
-RWTexture2D<float2> tiles : register(u0);
+RWTexture2D<float4> tiles : register(u0);
 cbuffer Params : register(b0) {
     uint2 size;
     uint tileSize;
@@ -21,22 +22,27 @@ cbuffer Params : register(b0) {
 };
 groupshared uint nearest;
 groupshared uint deepest;
+groupshared uint hasSky;
 [numthreads(16, 16, 1)]
 void main(uint3 groupId : SV_GroupID, uint3 laneId : SV_GroupThreadID, uint lane : SV_GroupIndex) {
     if (lane == 0) {
         nearest = 0x7F800000;
         deepest = 0;
+        hasSky = 0;
     }
     GroupMemoryBarrierWithGroupSync();
     uint2 begin = groupId.xy * tileSize;
     uint2 end = min(begin + tileSize, size);
     uint lo = 0x7F800000;
     uint hi = 0;
+    uint sawSky = 0;
     for (uint y = begin.y + laneId.y; y < end.y; y += 16) {
         for (uint x = begin.x + laneId.x; x < end.x; x += 16) {
             float d = depthMap.Load(int3(x, y, 0));
-            if (d == farDepth)
+            if (d == farDepth) {
+                sawSky = 1;
                 continue;
+            }
             uint bits = asuint(saturate(d)) & 0x7FFFFFFF;
             lo = min(lo, bits);
             hi = max(hi, bits);
@@ -44,9 +50,13 @@ void main(uint3 groupId : SV_GroupID, uint3 laneId : SV_GroupThreadID, uint lane
     }
     InterlockedMin(nearest, lo);
     InterlockedMax(deepest, hi);
+    if (sawSky != 0)
+        InterlockedOr(hasSky, 1);
     GroupMemoryBarrierWithGroupSync();
-    if (lane == 0)
-        tiles[groupId.xy] = nearest == 0x7F800000 ? float2(farDepth, farDepth) : float2(asfloat(nearest), asfloat(deepest));
+    if (lane == 0) {
+        float2 range = nearest == 0x7F800000 ? float2(farDepth, farDepth) : float2(asfloat(nearest), asfloat(deepest));
+        tiles[groupId.xy] = float4(range, hasSky != 0 ? 1.0 : 0.0, 0.0);
+    }
 }
 )";
 
@@ -107,7 +117,8 @@ cbuffer Params : register(b0) {
 groupshared uint local[4096];
 [numthreads(16, 16, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
-    for (uint i = lane; i < 4096; i += 256)
+    uint total = min(count, 4u) * 1024;
+    for (uint i = lane; i < total; i += 256)
         local[i] = 0;
     GroupMemoryBarrierWithGroupSync();
     bool inside = id.x < size.x && id.y < size.y;
@@ -129,7 +140,7 @@ void main(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    for (uint j = lane; j < count * 1024; j += 256) {
+    for (uint j = lane; j < total; j += 256) {
         uint v = local[j];
         if (v != 0) {
             uint was;
@@ -144,7 +155,7 @@ void main(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
 // depths) in the cascade's cells, raised to the piece's deepest light depth within the map's depths. The same bound as
 // ReceiverMask's MarkAir, with eight slices.
 constexpr char airSource[] = R"(
-Texture2D<float2> tiles : register(t0);
+Texture2D<float4> tiles : register(t0);
 RWByteAddressBuffer cells : register(u0);
 cbuffer Params : register(b0) {
     uint2 size;
@@ -160,6 +171,7 @@ cbuffer Params : register(b0) {
     float4 span;
     float4 airFrom;
     float4 airTo;
+    float4 depthEnds;  // x: the near plane's device depth, y: 1 where the depth is reversed (near 1, far 0)
 };
 // One thread's piece: its cells' box and deepest light depth; false where it marks nothing.
 bool Piece(uint3 id, out int x0, out int x1, out int y0, out int y1, out float deep) {
@@ -171,11 +183,18 @@ bool Piece(uint3 id, out int x0, out int x1, out int y0, out int y1, out float d
         return false;
     uint c0 = (group % groups.x) * 4, r0 = (group / groups.x) * 4;
     uint c1 = min(c0 + 4, tileGrid.x), r1 = min(r0 + 4, tileGrid.y);
-    float hi = 0.0;
-    for (uint r = r0; r < r1; ++r)
-        for (uint k = c0; k < c1; ++k)
-            hi = max(hi, tiles.Load(int3(k, r, 0)).y);
-    hi = min(1.0, hi + 1.2e-7);
+    bool reversed = depthEnds.y > 0.5;
+    float hi = reversed ? 1.0 : 0.0;
+    bool anySky = false;
+    for (uint r = r0; r < r1; ++r) {
+        for (uint k = c0; k < c1; ++k) {
+            float4 t = tiles.Load(int3(k, r, 0));
+            if (t.z > 0.5) anySky = true;
+            hi = reversed ? min(hi, t.x) : max(hi, t.y);
+        }
+    }
+    if (anySky) hi = reversed ? 0.0 : 1.0;
+    hi = reversed ? max(0.0, hi - 1.2e-7) : min(1.0, hi + 1.2e-7);
     float xs[2] = { 2.0 * c0 * tileSize / size.x - 1.0, 2.0 * min(c1 * tileSize, size.x) / size.x - 1.0 };
     float ys[2] = { 1.0 - 2.0 * r0 * tileSize / size.y, 1.0 - 2.0 * min(r1 * tileSize, size.y) / size.y };
     float3 nearP[4], farP[4];
@@ -183,8 +202,10 @@ bool Piece(uint3 id, out int x0, out int x1, out int y0, out int y1, out float d
     float zA = airTo[c], zB = airFrom[c];
     for (uint ray = 0; ray < 4; ++ray) {
         float x = xs[ray >> 1], y = ys[ray & 1];
-        float4 h0 = mul(float4(x, y, 0.0, 1.0), inverse);
+        float4 h0 = mul(float4(x, y, depthEnds.x, 1.0), inverse);
         float4 h1 = mul(float4(x, y, hi, 1.0), inverse);
+        if (reversed && !(h1.w > 1e-7))
+            h1 = mul(float4(x, y, max(hi, 1e-5), 1.0), inverse);
         if (!(h0.w > 0.0) || !(h1.w > 0.0))
             return false;
         nearP[ray] = h0.xyz / h0.w;
@@ -281,8 +302,9 @@ struct AirParams {
     float depthRow[4]{};
     float rowX[4][4]{}, rowY[4][4]{}, rowDepth[4][4]{};
     float span[4]{}, airFrom[4]{}, airTo[4]{};
+    float depthEnds[4]{};
 };
-static_assert(sizeof(AirParams) == 352);
+static_assert(sizeof(AirParams) == 368);
 
 struct Slot {
     W::ID3D11Texture2D* staging{};
@@ -341,22 +363,28 @@ void Release(T*& object) noexcept {
     if (object) object->Release();
     object = nullptr;
 }
-void ReleaseTargets() noexcept {
+void ReleaseTileTargets() noexcept {
     Release(tilesView);
     Release(tilesInput);
     Release(tiles);
-    Release(cellsView);
-    Release(cellsBuffer);
     for (auto& slot : ring) {
         Release(slot.staging);
-        Release(slot.cellsStaging);
         slot.pending = false;
         slot.cellCount = 0;
     }
     tilesColumns = tilesRows = 0;
 }
+void ReleaseCellTargets() noexcept {
+    Release(cellsView);
+    Release(cellsBuffer);
+    for (auto& slot : ring) {
+        Release(slot.cellsStaging);
+        slot.cellCount = 0;
+    }
+}
 void ReleaseDevice() noexcept {
-    ReleaseTargets();
+    ReleaseTileTargets();
+    ReleaseCellTargets();
     Release(shader);
     Release(params);
     Release(cellShader);
@@ -482,18 +510,20 @@ bool PrepareCells() {
     return true;
 }
 
-bool Prepare(std::uint32_t columns, std::uint32_t rows) {
-    if (deviceFailed) return false;
-    if (!shader && !CreateShader()) return false;
-    if (std::chrono::steady_clock::now() - shaderSince < std::chrono::milliseconds(500)) return false;
-    if (tiles && columns == tilesColumns && rows == tilesRows) return true;
-    ReleaseTargets();
+enum class Prep : std::uint8_t { Ready, Warming, Failed };
+
+Prep Prepare(std::uint32_t columns, std::uint32_t rows) {
+    if (deviceFailed) return Prep::Failed;
+    if (!shader && !CreateShader()) return Prep::Failed;
+    if (std::chrono::steady_clock::now() - shaderSince < std::chrono::milliseconds(500)) return Prep::Warming;
+    if (tiles && columns == tilesColumns && rows == tilesRows) return Prep::Ready;
+    ReleaseTileTargets();
     W::D3D11_TEXTURE2D_DESC desc{};
     desc.width = columns;
     desc.height = rows;
     desc.mipLevels = 1;
     desc.arraySize = 1;
-    desc.format = W::DXGI_FORMAT_R32G32_FLOAT;
+    desc.format = W::DXGI_FORMAT_R32G32B32A32_FLOAT;
     desc.sampleDesc.count = 1;
     desc.usage = W::D3D11_USAGE_DEFAULT;
     desc.bindFlags = W::D3D11_BIND_UNORDERED_ACCESS | W::D3D11_BIND_SHADER_RESOURCE;
@@ -512,30 +542,47 @@ bool Prepare(std::uint32_t columns, std::uint32_t rows) {
     for (auto& slot : ring) ok = ok && device->CreateTexture2D(&desc, nullptr, &slot.staging) >= 0;
     if (!ok) {
         logger::warn("Receiver depth: could not create its {}x{} tile textures", columns, rows);
-        ReleaseTargets();
+        ReleaseTileTargets();
         deviceFailed = true;
-        return false;
+        return Prep::Failed;
     }
     tilesColumns = columns;
     tilesRows = rows;
-    return true;
+    return Prep::Ready;
 }
 
 void Publish(const Grid& info, const W::D3D11_MAPPED_SUBRESOURCE& mapped) {
     auto minDepth = std::move(scratch.minDepth), maxDepth = std::move(scratch.maxDepth);
+    auto hasSky = std::move(scratch.hasSky);
     scratch = info;
     const auto count = static_cast<std::size_t>(info.columns) * info.rows;
     minDepth.resize(count);
     maxDepth.resize(count);
+    hasSky.resize(count);
+    const float sky = info.FarDepth();
+    std::uint32_t reachX = 0, reachY = 0;
+    bool bottom = false;
     for (std::uint32_t r = 0; r < info.rows; ++r) {
         const auto* row = reinterpret_cast<const float*>(static_cast<const std::uint8_t*>(mapped.data) + static_cast<std::size_t>(r) * mapped.rowPitch);
+        const auto rowOffset = static_cast<std::size_t>(r) * info.columns;
         for (std::uint32_t c = 0; c < info.columns; ++c) {
-            minDepth[static_cast<std::size_t>(r) * info.columns + c] = row[2 * c];
-            maxDepth[static_cast<std::size_t>(r) * info.columns + c] = row[2 * c + 1];
+            const float lo = row[4 * c], hi = row[4 * c + 1];
+            minDepth[rowOffset + c] = lo;
+            maxDepth[rowOffset + c] = hi;
+            hasSky[rowOffset + c] = row[4 * c + 2] > 0.5f ? 1 : 0;
+            if (lo != sky) {
+                reachX = std::max(reachX, c + 1);
+                reachY = std::max(reachY, r + 1);
+                if (r + 1 == info.rows) bottom = true;
+            }
         }
     }
     scratch.minDepth = std::move(minDepth);
     scratch.maxDepth = std::move(maxDepth);
+    scratch.hasSky = std::move(hasSky);
+    scratch.bottomSpans = bottom;
+    scratch.reachColumns = reachX;
+    scratch.reachRows = reachY;
     std::scoped_lock guard(resultLock);
     std::swap(published, scratch);
     hasResult = true;
@@ -620,31 +667,39 @@ bool BoundForWriting(W::ID3D11DeviceContext* context, W::ID3D11Resource* resourc
     return writing;
 }
 
-// One compute pass with the context's compute slot 0 state put back after.
-void Run(W::ID3D11DeviceContext* context, W::ID3D11ComputeShader* program, W::ID3D11ShaderResourceView* input,
-         W::ID3D11UnorderedAccessView* output, W::ID3D11Buffer* constants, std::uint32_t x, std::uint32_t y) {
-    W::ID3D11ComputeShader* oldShader = nullptr;
-    W::ID3D11ShaderResourceView* oldView = nullptr;
-    W::ID3D11UnorderedAccessView* oldTarget = nullptr;
-    W::ID3D11Buffer* oldParams = nullptr;
-    context->CSGetShader(&oldShader, nullptr, nullptr);
-    context->CSGetShaderResources(0, 1, &oldView);
-    context->CSGetUnorderedAccessViews(0, 1, &oldTarget);
-    context->CSGetConstantBuffers(0, 1, &oldParams);
+// Saves the context's compute slot 0 state once across all capture passes and puts it back on scope exit.
+struct ComputeStateGuard {
+    W::ID3D11DeviceContext* context;
+    W::ID3D11ComputeShader* oldShader{};
+    W::ID3D11ShaderResourceView* oldView{};
+    W::ID3D11UnorderedAccessView* oldTarget{};
+    W::ID3D11Buffer* oldParams{};
+    explicit ComputeStateGuard(W::ID3D11DeviceContext* c) noexcept : context(c) {
+        context->CSGetShader(&oldShader, nullptr, nullptr);
+        context->CSGetShaderResources(0, 1, &oldView);
+        context->CSGetUnorderedAccessViews(0, 1, &oldTarget);
+        context->CSGetConstantBuffers(0, 1, &oldParams);
+    }
+    ~ComputeStateGuard() {
+        const std::uint32_t keepCount = ~0u;
+        context->CSSetShader(oldShader, nullptr, 0);
+        context->CSSetShaderResources(0, 1, &oldView);
+        context->CSSetUnorderedAccessViews(0, 1, &oldTarget, &keepCount);
+        context->CSSetConstantBuffers(0, 1, &oldParams);
+        Release(oldShader);
+        Release(oldView);
+        Release(oldTarget);
+        Release(oldParams);
+    }
+};
+
+void Dispatch(W::ID3D11DeviceContext* context, W::ID3D11ComputeShader* program, W::ID3D11ShaderResourceView* input,
+              W::ID3D11UnorderedAccessView* output, W::ID3D11Buffer* constants, std::uint32_t x, std::uint32_t y) {
     context->CSSetShader(program, nullptr, 0);
     context->CSSetShaderResources(0, 1, &input);
     context->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
     context->CSSetConstantBuffers(0, 1, &constants);
     context->Dispatch(x, y, 1);
-    const std::uint32_t keepCount = ~0u;
-    context->CSSetShader(oldShader, nullptr, 0);
-    context->CSSetShaderResources(0, 1, &oldView);
-    context->CSSetUnorderedAccessViews(0, 1, &oldTarget, &keepCount);
-    context->CSSetConstantBuffers(0, 1, &oldParams);
-    Release(oldShader);
-    Release(oldView);
-    Release(oldTarget);
-    Release(oldParams);
 }
 }  // namespace
 
@@ -675,7 +730,7 @@ Timing* StartTiming(W::ID3D11DeviceContext* context) {
             const double ms = 1000.0 / static_cast<double>(clock.frequency);
             tileSum += static_cast<double>(at[1] - at[0]) * ms;
             cellSum += static_cast<double>(at[2] - at[1]) * ms;
-            airSum += static_cast<double>(at[3] - at[2]) * ms;
+            if (t.air) airSum += static_cast<double>(at[3] - at[2]) * ms;
             ++timedCaptures;
         }
     }
@@ -761,8 +816,17 @@ void Capture(W::ID3D11DeviceContext* context, W::ID3D11ShaderResourceView* depth
     if (origin) info.origin = {origin[0], origin[1], origin[2]};
 
     auto* resource = Readable(depth, width, height);
-    if (!resource || BoundForWriting(context, resource) || !Prepare(info.columns, info.rows)) {
-        ++failures[!resource ? 2 : BoundForWriting(context, resource) ? 3 : 4];
+    if (!resource) {
+        ++failures[2];
+        return;
+    }
+    if (BoundForWriting(context, resource)) {
+        ++failures[3];
+        return;
+    }
+    const auto prep = Prepare(info.columns, info.rows);
+    if (prep != Prep::Ready) {
+        if (prep == Prep::Failed) ++failures[4];
         return;
     }
     const Params set{width, height, info.tileSize, info.FarDepth()};
@@ -771,64 +835,73 @@ void Capture(W::ID3D11DeviceContext* context, W::ID3D11ShaderResourceView* depth
         paramsSet = set;
     }
     Timing* timing = timingOn ? StartTiming(context) : nullptr;
-    if (timing) context->End(timing->stamps[0]);
-    Run(context, shader, depth, tilesView, params, info.columns, info.rows);
     auto& slot = ring[next];
-    context->CopyResource(slot.staging, tiles);
     slot.cellCount = 0;
-    if (cells && cells->count && !reversed && PrepareCells()) {
-        CellParams cellSet{width, height, std::min(cells->count, cellCascades), info.FarDepth()};
-        for (std::size_t i = 0; i < 16; ++i) cellSet.inverse[i] = static_cast<float>(info.inverse[i]);
-        for (std::uint32_t c = 0; c < cellSet.count; ++c) {
-            const auto& v = cells->views[c];
-            std::memcpy(cellSet.rowX[c], v.rowX.data(), sizeof(cellSet.rowX[c]));
-            std::memcpy(cellSet.rowY[c], v.rowY.data(), sizeof(cellSet.rowY[c]));
-            std::memcpy(cellSet.rowDepth[c], v.rowDepth.data(), sizeof(cellSet.rowDepth[c]));
-            cellSet.span[c] = v.span;
-        }
-        context->UpdateSubresource(cellParams, 0, nullptr, &cellSet, 0, 0);
-        const std::uint32_t zero[4]{};
-        context->ClearUnorderedAccessViewUint(cellsView, zero);
+    slot.info.cellsHaveAir = false;
+    {
+        ComputeStateGuard csGuard(context);
+        if (timing) context->End(timing->stamps[0]);
+        Dispatch(context, shader, depth, tilesView, params, info.columns, info.rows);
         if (timing) context->End(timing->stamps[1]);
-        if (cellSharedShader && !directCells)
-            Run(context, cellSharedShader, depth, cellsView, cellParams, (width + 15) / 16, (height + 15) / 16);
-        else
-            Run(context, cellShader, depth, cellsView, cellParams, (width + 7) / 8, (height + 7) / 8);
-        if (timing) context->End(timing->stamps[2]);
-        slot.info.cellsHaveAir = false;
-        bool anyAir = false;
-        for (std::uint32_t c = 0; c < cellSet.count; ++c) anyAir = anyAir || cells->views[c].airTo > cells->views[c].airFrom;
-        if (anyAir && airShader && airParams && tilesInput) {
-            AirParams air{width, height, info.tileSize, cellSet.count, info.columns, info.rows, (info.columns + 3) / 4, (info.rows + 3) / 4};
-            std::memcpy(air.inverse, cellSet.inverse, sizeof(air.inverse));
-            // A camera-relative point's view depth: the w column of the view-projection (row vectors).
-            air.depthRow[0] = static_cast<float>(info.viewProj[3]);
-            air.depthRow[1] = static_cast<float>(info.viewProj[7]);
-            air.depthRow[2] = static_cast<float>(info.viewProj[11]);
-            air.depthRow[3] = static_cast<float>(info.viewProj[15]);
-            std::memcpy(air.rowX, cellSet.rowX, sizeof(air.rowX));
-            std::memcpy(air.rowY, cellSet.rowY, sizeof(air.rowY));
-            std::memcpy(air.rowDepth, cellSet.rowDepth, sizeof(air.rowDepth));
-            std::memcpy(air.span, cellSet.span, sizeof(air.span));
+        // Unbind tilesView before copying tiles or reading it via tilesInput in the air pass.
+        W::ID3D11UnorderedAccessView* noUav = nullptr;
+        context->CSSetUnorderedAccessViews(0, 1, &noUav, nullptr);
+        context->CopyResource(slot.staging, tiles);
+        if (cells && cells->count && PrepareCells()) {
+            CellParams cellSet{width, height, std::min(cells->count, cellCascades), info.FarDepth()};
+            for (std::size_t i = 0; i < 16; ++i) cellSet.inverse[i] = static_cast<float>(info.inverse[i]);
             for (std::uint32_t c = 0; c < cellSet.count; ++c) {
-                air.airFrom[c] = cells->views[c].airFrom;
-                air.airTo[c] = cells->views[c].airTo;
+                const auto& v = cells->views[c];
+                std::memcpy(cellSet.rowX[c], v.rowX.data(), sizeof(cellSet.rowX[c]));
+                std::memcpy(cellSet.rowY[c], v.rowY.data(), sizeof(cellSet.rowY[c]));
+                std::memcpy(cellSet.rowDepth[c], v.rowDepth.data(), sizeof(cellSet.rowDepth[c]));
+                cellSet.span[c] = v.span;
             }
-            context->UpdateSubresource(airParams, 0, nullptr, &air, 0, 0);
-            const std::uint32_t threads = air.groupsX * air.groupsY * 8;
-            Run(context, airShader, tilesInput, cellsView, airParams, (threads + 63) / 64, cellSet.count);
-            slot.info.cellsHaveAir = true;
-            if (timing) timing->air = true;
+            context->UpdateSubresource(cellParams, 0, nullptr, &cellSet, 0, 0);
+            const std::uint32_t zero[4]{};
+            context->ClearUnorderedAccessViewUint(cellsView, zero);
+            if (cellSharedShader && !directCells)
+                Dispatch(context, cellSharedShader, depth, cellsView, cellParams, (width + 15) / 16, (height + 15) / 16);
+            else
+                Dispatch(context, cellShader, depth, cellsView, cellParams, (width + 7) / 8, (height + 7) / 8);
+            if (timing) context->End(timing->stamps[2]);
+            bool anyAir = false;
+            for (std::uint32_t c = 0; c < cellSet.count; ++c) anyAir = anyAir || cells->views[c].airTo > cells->views[c].airFrom;
+            if (anyAir && airShader && airParams && tilesInput) {
+                AirParams air{width, height, info.tileSize, cellSet.count, info.columns, info.rows, (info.columns + 3) / 4, (info.rows + 3) / 4};
+                std::memcpy(air.inverse, cellSet.inverse, sizeof(air.inverse));
+                // A camera-relative point's view depth: the w column of the view-projection (row vectors).
+                air.depthRow[0] = static_cast<float>(info.viewProj[3]);
+                air.depthRow[1] = static_cast<float>(info.viewProj[7]);
+                air.depthRow[2] = static_cast<float>(info.viewProj[11]);
+                air.depthRow[3] = static_cast<float>(info.viewProj[15]);
+                std::memcpy(air.rowX, cellSet.rowX, sizeof(air.rowX));
+                std::memcpy(air.rowY, cellSet.rowY, sizeof(air.rowY));
+                std::memcpy(air.rowDepth, cellSet.rowDepth, sizeof(air.rowDepth));
+                std::memcpy(air.span, cellSet.span, sizeof(air.span));
+                air.depthEnds[0] = reversed ? 1.0f : 0.0f;
+                air.depthEnds[1] = reversed ? 1.0f : 0.0f;
+                for (std::uint32_t c = 0; c < cellSet.count; ++c) {
+                    air.airFrom[c] = cells->views[c].airFrom;
+                    air.airTo[c] = cells->views[c].airTo;
+                }
+                context->UpdateSubresource(airParams, 0, nullptr, &air, 0, 0);
+                const std::uint32_t threads = air.groupsX * air.groupsY * 8;
+                Dispatch(context, airShader, tilesInput, cellsView, airParams, (threads + 63) / 64, cellSet.count);
+                slot.info.cellsHaveAir = true;
+                if (timing) timing->air = true;
+            }
+            if (timing) context->End(timing->stamps[3]);
+            context->CSSetUnorderedAccessViews(0, 1, &noUav, nullptr);
+            context->CopyResource(slot.cellsStaging, cellsBuffer);
+            slot.cellCount = cellSet.count;
         }
-        context->CopyResource(slot.cellsStaging, cellsBuffer);
-        slot.cellCount = cellSet.count;
     }
     if (timing) {
         if (!slot.cellCount) {
-            context->End(timing->stamps[1]);
             context->End(timing->stamps[2]);
+            context->End(timing->stamps[3]);
         }
-        context->End(timing->stamps[3]);
         context->End(timing->disjoint);
         timing->pending = true;
     }
@@ -840,10 +913,34 @@ void Capture(W::ID3D11DeviceContext* context, W::ID3D11ShaderResourceView* depth
     lastFrame = frame;
 }
 
-bool Latest(Grid& out) {
+std::uint64_t LatestFrame() noexcept {
+    std::scoped_lock guard(resultLock);
+    return hasResult ? published.frame : 0;
+}
+
+bool Latest(Grid& out, bool includeTileDepths) {
     std::scoped_lock guard(resultLock);
     if (!hasResult) return false;
-    out = published;
+    if (includeTileDepths) {
+        out = published;
+        return true;
+    }
+    out.frame = published.frame;
+    out.width = published.width;
+    out.height = published.height;
+    out.tileSize = published.tileSize;
+    out.columns = published.columns;
+    out.rows = published.rows;
+    out.reversed = published.reversed;
+    out.viewProj = published.viewProj;
+    out.inverse = published.inverse;
+    out.origin = published.origin;
+    out.bottomSpans = published.bottomSpans;
+    out.reachColumns = published.reachColumns;
+    out.reachRows = published.reachRows;
+    out.cellCount = published.cellCount;
+    out.cellsHaveAir = published.cellsHaveAir;
+    for (std::uint32_t c = 0; c < published.cellCount && c < cellCascades; ++c) out.cells[c] = published.cells[c];
     return true;
 }
 

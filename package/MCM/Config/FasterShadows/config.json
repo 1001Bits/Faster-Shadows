@@ -1,0 +1,42 @@
+{
+    "modName": "FasterShadows",
+    "displayName": "Faster Shadows",
+    "minMcmVersion": 1,
+    "content": [
+        {"type": "text", "text": "The switches apply at once; the shadow rules the next time you start the game."},
+        {"type": "spacer"},
+
+        {"type": "section", "text": "General"},
+        {"id": "bEnabled:General", "type": "switcher", "text": "Faster Shadows", "help": "Off draws the shadows exactly as the game does.", "valueOptions": {"sourceType": "ModSettingBool"}},
+        {"type": "spacer"},
+
+        {"type": "section", "text": "Sun shadows"},
+        {"id": "bCascadeCadence:SunShadows", "type": "switcher", "text": "Staggered cascades", "help": "The near shadow cascade updates every frame, the middle one every second frame and the far one every fourth. Off redraws every cascade every frame.", "valueOptions": {"sourceType": "ModSettingBool"}},
+        {"id": "bCadenceSkipCull:SunShadows", "type": "switcher", "text": "Skip culling of kept cascades", "help": "A cascade that keeps its shadow map this frame also skips gathering its shadow casters. Needs staggered cascades.", "valueOptions": {"sourceType": "ModSettingBool"}},
+        {"id": "bSmoothPacing:SunShadows", "type": "switcher", "text": "Smooth frame pacing", "help": "The middle and far cascades take turns, so every frame skips one of them. Frame times are more even, for a little less speed. Try it if you play without a frame cap or G-Sync/FreeSync and frames feel uneven. Needs staggered cascades.", "valueOptions": {"sourceType": "ModSettingBool"}},
+        {"id": "bCrunchyBiscuit007:SunShadows", "type": "switcher", "text": "CrunchyBiscuit007 setting", "help": "For two shadow splits (iDirShadowSplits=2): the near and far cascades update on alternate frames, so every frame draws one of them and frame times stay flat. Shadows of things moving close by update at half rate. Needs staggered cascades.", "valueOptions": {"sourceType": "ModSettingBool"}},
+        {"id": "bCullOnWorkerThread:SunShadows", "type": "switcher", "text": "Worker thread", "help": "Gathers the sun's shadow casters on a separate thread while the main thread draws the scene. Outdoors with precombined visibility only.", "valueOptions": {"sourceType": "ModSettingBool"}},
+        {"id": "bCasterQueryOnWorkerThread:SunShadows", "type": "switcher", "text": "Caster query on the worker", "help": "The worker thread also finds which sun shadow casters precombined visibility keeps, while the main thread prepares the scene. Same casters, same shadows. Needs the worker thread.", "valueOptions": {"sourceType": "ModSettingBool"}},
+        {"type": "spacer"},
+
+        {"type": "section", "text": "Lamp shadows"},
+        {"id": "bAutoReuse:LampShadows", "type": "switcher", "text": "Reuse lamp shadows where there are several", "help": "Turns lamp shadow reuse on by itself where 2 or more shadow-casting lamps are in view, and off again after half a minute without them. Lamp shadow mods such as Wasteland Illumination or Ultra Exterior Lighting gain the most.", "valueOptions": {"sourceType": "ModSettingBool"}},
+        {"id": "bReuse:LampShadows", "type": "switcher", "text": "Always reuse lamp shadows", "help": "Lamp shadow reuse everywhere: a shadow-casting lamp whose shadow would come out the same puts back a copy instead of drawing it again. It still draws every few frames, and every frame while the lamp or anything casting into it moves. Each lamp's copy uses some video memory.", "valueOptions": {"sourceType": "ModSettingBool"}},
+        {"type": "spacer"},
+
+        {"type": "section", "text": "Shadow rules (restart)"},
+        {"type": "text", "text": "Optional small shadow caster removal for small FPS gain, some far distance shadows will be hidden."},
+        {"id": "bEnabled:SunShadows", "type": "switcher", "text": "Drop small, distant sun shadows", "help": "Small objects far away stop casting sun shadows. Never in the nearest cascade or with a low sun. Takes effect the next time you start the game.", "valueOptions": {"sourceType": "ModSettingBool"}},
+        {"id": "bEnabled:ActorShadows", "type": "switcher", "text": "Drop distant characters' shadows", "help": "Characters and creatures beyond about 50 m cast no shadows. Not with a low sun. Takes effect the next time you start the game.", "valueOptions": {"sourceType": "ModSettingBool"}},
+        {"id": "bEnabled:PointShadows", "type": "switcher", "text": "Drop small lamp shadows", "help": "Small objects far from a lamp stop casting its shadow, outdoors only. Takes effect the next time you start the game.", "valueOptions": {"sourceType": "ModSettingBool"}},
+        {"id": "bEnabled:RainOcclusion", "type": "switcher", "text": "Leave small objects out of the rain map", "help": "Rain or snow can then fall through small roofs. Takes effect the next time you start the game.", "valueOptions": {"sourceType": "ModSettingBool"}},
+        {"type": "spacer"},
+
+        {"type": "section", "text": "Development controls"},
+        {"id": "bDevControls:General", "type": "switcher", "text": "Compare key (F10)", "help": "Lets the key set in FasterShadows.ini (F10 by default) switch Faster Shadows off and on in game, to compare with vanilla. Off by default, so it cannot be pressed by accident.", "valueOptions": {"sourceType": "ModSettingBool"}},
+        {"type": "spacer"},
+
+        {"type": "section", "text": "Fallout 4 VR"},
+        {"id": "bCascadeRedraw:VR", "type": "switcher", "text": "Cascade redraw", "help": "Fallout 4 VR only: a cascade your head moved or turned away from joins the game's next refit, so far shadows catch up sooner.", "valueOptions": {"sourceType": "ModSettingBool"}}
+    ]
+}
